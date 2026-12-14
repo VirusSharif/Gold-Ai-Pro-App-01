@@ -1,0 +1,6 @@
+{
+  "name": "Gold AI Pro",
+  "description": "Professional Smart Money Concepts (SMC) liquidity scalping terminal with real-time market feeds, multi-timeframe signal engine, interactive candlestick charting, and trading journal.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
