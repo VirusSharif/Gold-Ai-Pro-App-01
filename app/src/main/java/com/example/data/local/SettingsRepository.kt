@@ -9,8 +9,11 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.domain.model.PositionBoxPresentation
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import org.json.JSONArray
+import org.json.JSONObject
 
 private val Context.settingsDataStore: DataStore<Preferences> by preferencesDataStore(name = "gold_ai_settings")
 
@@ -38,6 +41,7 @@ class SettingsRepository(private val context: Context) {
         val SHOW_SIGNAL_BOX = booleanPreferencesKey("show_signal_box")
         val AUTO_SAVE_SIGNALS = booleanPreferencesKey("auto_save_signals")
         val DEFAULT_RIGHT_OFFSET_BARS = floatPreferencesKey("default_right_offset_bars")
+        val POSITION_BOX_OVERRIDES = stringPreferencesKey("position_box_overrides")
     }
 
     val settingsFlow: Flow<TerminalSettings> = context.settingsDataStore.data.map { prefs ->
@@ -53,6 +57,11 @@ class SettingsRepository(private val context: Context) {
             defaultRightOffsetBars = (prefs[Keys.DEFAULT_RIGHT_OFFSET_BARS] ?: 24f).coerceIn(10f, 40f)
         )
     }
+
+    val positionBoxOverridesFlow: Flow<Map<String, PositionBoxPresentation>> =
+        context.settingsDataStore.data.map { prefs ->
+            parsePositionBoxOverrides(prefs[Keys.POSITION_BOX_OVERRIDES])
+        }
 
     suspend fun updateSelectedSymbol(symbol: String) {
         context.settingsDataStore.edit { it[Keys.SELECTED_SYMBOL] = symbol }
@@ -82,6 +91,50 @@ class SettingsRepository(private val context: Context) {
             it[Keys.SHOW_VOLUME_BARS] = showVolumeBars
             it[Keys.SHOW_SIGNAL_BOX] = showSignalBox
             it[Keys.AUTO_SAVE_SIGNALS] = autoSaveSignals
+        }
+    }
+
+    suspend fun savePositionBoxPresentation(presentation: PositionBoxPresentation) {
+        context.settingsDataStore.edit { prefs ->
+            val current = parsePositionBoxOverrides(prefs[Keys.POSITION_BOX_OVERRIDES]).toMutableMap()
+            current[presentation.signalId] = presentation.copy(isSelected = false)
+            val trimmed = current.values.toList().takeLast(40)
+            val arr = JSONArray()
+            for (item in trimmed) {
+                arr.put(
+                    JSONObject().apply {
+                        put("signalId", item.signalId)
+                        put("startTimeMs", item.startTimeMs)
+                        put("endTimeMs", item.endTimeMs)
+                    }
+                )
+            }
+            prefs[Keys.POSITION_BOX_OVERRIDES] = arr.toString()
+        }
+    }
+
+    private fun parsePositionBoxOverrides(raw: String?): Map<String, PositionBoxPresentation> {
+        if (raw.isNullOrBlank()) return emptyMap()
+        return try {
+            val arr = JSONArray(raw)
+            val result = LinkedHashMap<String, PositionBoxPresentation>()
+            for (i in 0 until arr.length()) {
+                val obj = arr.getJSONObject(i)
+                val id = obj.optString("signalId")
+                if (id.isNotBlank()) {
+                    val startMs = obj.getLong("startTimeMs")
+                    val endMs = obj.getLong("endTimeMs")
+                    result[id] = PositionBoxPresentation(
+                        signalId = id,
+                        startTimeMs = startMs,
+                        endTimeMs = endMs,
+                        isSelected = false
+                    )
+                }
+            }
+            result
+        } catch (_: Exception) {
+            emptyMap()
         }
     }
 }

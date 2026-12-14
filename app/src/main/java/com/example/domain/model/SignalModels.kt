@@ -168,3 +168,15 @@ data class ChartDrawing(
     val colorHex: Long = 0xFFF0B90B,
     val createdAtMs: Long = System.currentTimeMillis()
 )
+
+/**
+ * Presentation-only horizontal layout settings for an AI Position Box.
+ * Kept strictly separated from immutable TradeSignal pricing and execution data.
+ */
+data class PositionBoxPresentation(
+    val signalId: String,
+    val startTimeMs: Long,
+    val endTimeMs: Long,
+    val isSelected: Boolean = false
+)
+

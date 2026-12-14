@@ -31,6 +31,7 @@ import com.example.domain.model.MarketFeedMeta
 import com.example.domain.model.MarketSymbol
 import com.example.domain.model.MarketTicker
 import com.example.domain.model.PerformanceStats
+import com.example.domain.model.PositionBoxPresentation
 import com.example.domain.model.ReportPeriod
 import com.example.domain.model.SignalEngineResult
 import com.example.domain.model.SignalStatus
@@ -78,7 +79,9 @@ data class TerminalUiState(
     val selectedDrawingId: String? = null,
     val showManualDrawings: Boolean = true,
     val isSignalBoxVisibleOnChart: Boolean = true,
-    val isFullScreenChart: Boolean = false
+    val isFullScreenChart: Boolean = false,
+    val positionBoxPresentations: Map<String, PositionBoxPresentation> = emptyMap(),
+    val selectedPositionBoxSignalId: String? = null
 )
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -151,6 +154,11 @@ class GoldAiViewModel(application: Application) : AndroidViewModel(application) 
             }
             loadMarketAndStartStreams(sym, tf, triggerAnalysis = true)
         }
+        viewModelScope.launch {
+            settingsRepo.positionBoxOverridesFlow.collect { overrides ->
+                _uiState.update { it.copy(positionBoxPresentations = overrides) }
+            }
+        }
         startFreshnessWatchdog()
     }
 
@@ -170,6 +178,7 @@ class GoldAiViewModel(application: Application) : AndroidViewModel(application) 
                     SignalEngineResult(locked, null, null, null, null, null, locked.createdAtMs)
                 },
                 selectedDrawingId = null,
+                selectedPositionBoxSignalId = null,
                 errorMessage = null
             )
         }
@@ -796,18 +805,51 @@ class GoldAiViewModel(application: Application) : AndroidViewModel(application) 
         signalStateManager.clearSignal(_uiState.value.selectedSymbol.symbol)
         _uiState.update { state ->
             state.copy(
-                signalResult = state.signalResult?.copy(activeSignal = null)
+                signalResult = state.signalResult?.copy(activeSignal = null),
+                selectedPositionBoxSignalId = null
             )
+        }
+    }
+
+    fun selectPositionBox(signalId: String?) {
+        _uiState.update {
+            it.copy(
+                selectedPositionBoxSignalId = signalId,
+                selectedDrawingId = if (signalId != null) null else it.selectedDrawingId
+            )
+        }
+    }
+
+    fun updatePositionBoxPresentation(presentation: PositionBoxPresentation) {
+        val normalized = presentation.copy(isSelected = false)
+        _uiState.update { state ->
+            state.copy(
+                positionBoxPresentations = state.positionBoxPresentations + (normalized.signalId to normalized)
+            )
+        }
+        viewModelScope.launch {
+            settingsRepo.savePositionBoxPresentation(normalized)
         }
     }
 
     // Drawing tools
     fun selectDrawingTool(tool: DrawingToolType) {
-        _uiState.update { it.copy(activeTool = tool, selectedDrawingId = null) }
+        _uiState.update {
+            it.copy(
+                activeTool = tool,
+                selectedDrawingId = null,
+                selectedPositionBoxSignalId = if (tool != DrawingToolType.SELECT) null else it.selectedPositionBoxSignalId
+            )
+        }
     }
 
     fun selectDrawing(id: String?) {
-        _uiState.update { it.copy(selectedDrawingId = id) }
+        _uiState.update {
+            it.copy(
+                selectedDrawingId = id,
+                selectedPositionBoxSignalId = if (id != null) null else it.selectedPositionBoxSignalId
+            )
+        }
     }
 
     fun toggleManualDrawingsVisibility() {

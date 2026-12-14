@@ -63,6 +63,7 @@ import com.example.domain.model.ChartDrawing
 import com.example.domain.model.DrawingToolType
 import com.example.domain.model.FeedFreshness
 import com.example.domain.model.MarketSymbol
+import com.example.domain.model.PositionBoxPresentation
 import com.example.domain.model.SignalClassification
 import com.example.domain.model.SignalDirection
 import com.example.domain.model.SignalStatus
@@ -106,6 +107,8 @@ fun TerminalScreen(
     onSelectTool: (DrawingToolType) -> Unit,
     onSelectDrawing: (String?) -> Unit,
     onCommitDrawing: (ChartDrawing) -> Unit,
+    onSelectPositionBox: (String?) -> Unit,
+    onUpdatePositionBoxPresentation: (PositionBoxPresentation) -> Unit,
     onToggleManualDrawings: () -> Unit,
     onDeleteSelectedDrawing: () -> Unit,
     onClearAllDrawings: () -> Unit,
@@ -416,7 +419,10 @@ fun TerminalScreen(
                 priceDecimals = uiState.selectedSymbol.priceDecimals,
                 timeframe = uiState.selectedTimeframe,
                 candles = uiState.candles,
+                liveMarketPrice = uiState.ticker?.lastPrice,
                 activeSignal = uiState.signalResult?.activeSignal,
+                positionBoxPresentations = uiState.positionBoxPresentations,
+                selectedPositionBoxSignalId = uiState.selectedPositionBoxSignalId,
                 drawings = drawings,
                 activeTool = uiState.activeTool,
                 selectedDrawingId = uiState.selectedDrawingId,
@@ -425,6 +431,8 @@ fun TerminalScreen(
                 showSignalBox = uiState.isSignalBoxVisibleOnChart,
                 onSelectDrawing = onSelectDrawing,
                 onCommitDrawing = onCommitDrawing,
+                onSelectPositionBox = onSelectPositionBox,
+                onUpdatePositionBoxPresentation = onUpdatePositionBoxPresentation,
                 onRequestTextAnnotation = { timeMs, price ->
                     pendingTextLocation = timeMs to price
                     noteInput = ""

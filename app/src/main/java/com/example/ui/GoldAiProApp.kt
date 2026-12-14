@@ -162,6 +162,8 @@ fun GoldAiProApp(
                             onSelectTool = viewModel::selectDrawingTool,
                             onSelectDrawing = viewModel::selectDrawing,
                             onCommitDrawing = viewModel::upsertDrawing,
+                            onSelectPositionBox = viewModel::selectPositionBox,
+                            onUpdatePositionBoxPresentation = viewModel::updatePositionBoxPresentation,
                             onToggleManualDrawings = viewModel::toggleManualDrawingsVisibility,
                             onDeleteSelectedDrawing = viewModel::deleteSelectedDrawing,
                             onClearAllDrawings = viewModel::clearAllDrawings,

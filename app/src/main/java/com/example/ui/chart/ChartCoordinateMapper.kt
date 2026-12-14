@@ -1,6 +1,9 @@
 package com.example.ui.chart
 
 import com.example.domain.model.Candle
+import com.example.domain.model.EntryExecutionType
+import com.example.domain.model.PositionBoxPresentation
+import com.example.domain.model.SignalStatus
 import com.example.domain.model.TradeSignal
 import kotlin.math.abs
 import kotlin.math.max
@@ -44,8 +47,33 @@ data class PositionBoxGeometry(
     val riskBottom: Float
 ) {
     val boxWidth: Float get() = (endX - startX).coerceAtLeast(0f)
+    val boxTop: Float get() = min(profitTop, riskTop)
+    val boxBottom: Float get() = max(profitBottom, riskBottom)
     val isHorizontallyVisible: Boolean get() = endX >= 0f && startX <= Float.MAX_VALUE
 }
+
+enum class PositionBoxHandle {
+    NONE,
+    LEFT,
+    RIGHT
+}
+
+/**
+ * Exact, chart-coordinate-anchored geometry for the dashed Live Price Tracking Line
+ * connecting the original immutable entry anchor to the current live price (when open)
+ * or final verified exit outcome (when closed).
+ */
+data class TrackingLineGeometry(
+    val startX: Float,
+    val startY: Float,
+    val endX: Float,
+    val endY: Float,
+    val isLiveTracking: Boolean,
+    val entryTimeMs: Long,
+    val entryPrice: Double,
+    val trackedTimeMs: Long,
+    val trackedPrice: Double
+)
 
 object ChartCoordinateMapper {
 
@@ -305,29 +333,86 @@ object ChartCoordinateMapper {
         return viewport.minPrice + norm * span
     }
 
-    /**
-     * Computes exact TradingView-style Position Box screen geometry from canonical signal anchors.
-     * - Left edge strictly locked to signal.anchorTimeMs (exact entry/signal candle).
-     * - Right edge locked to signal end timestamp (outcomeTimestampMs if closed, else max(boxEndTimeMs, latestCandle)),
-     *   with a minimum proportional candle width (4 * barStep) so it scales cleanly when zooming on coarse timeframes.
-     * - Vertical edges use unclamped priceToY() so BUY/SELL zones stay aligned with exact chart prices.
-     */
-    fun computePositionBoxGeometry(
+    fun defaultPositionBoxPresentation(
         viewport: ChartViewport,
         signal: TradeSignal
-    ): PositionBoxGeometry {
-        val startX = timeToX(viewport, signal.anchorTimeMs)
-
+    ): PositionBoxPresentation {
         val defaultSpanMs = 24L * viewport.intervalMs
         val lastCandleTime = viewport.candles.lastOrNull()?.openTimeMs ?: signal.anchorTimeMs
-        val rawEndTimeMs = if (signal.status.isTerminalOutcome && signal.outcomeTimestampMs != null) {
-            max(signal.outcomeTimestampMs, signal.anchorTimeMs)
+        val minDurationMs = 2L * viewport.intervalMs
+        val defaultEnd = if (signal.status.isTerminalOutcome && signal.outcomeTimestampMs != null) {
+            max(signal.outcomeTimestampMs, signal.anchorTimeMs + minDurationMs)
         } else {
             max(signal.boxEndTimeMs ?: (signal.anchorTimeMs + defaultSpanMs), lastCandleTime)
         }
+        return PositionBoxPresentation(
+            signalId = signal.id,
+            startTimeMs = signal.anchorTimeMs,
+            endTimeMs = max(defaultEnd, signal.anchorTimeMs + minDurationMs),
+            isSelected = false
+        )
+    }
 
-        val rawEndX = timeToX(viewport, rawEndTimeMs)
-        val minScaledWidth = viewport.barStep * 4f
+    /**
+     * Adjusts ONLY the horizontal duration (startTimeMs or endTimeMs) of a Position Box presentation.
+     * Never alters any TradeSignal price levels (Entry, SL, TP1, TP2, TP3, R:R), direction, or execution timestamp.
+     */
+    fun resizePositionBoxHorizontally(
+        viewport: ChartViewport,
+        signal: TradeSignal,
+        currentPresentation: PositionBoxPresentation?,
+        handle: PositionBoxHandle,
+        targetX: Float
+    ): PositionBoxPresentation {
+        val base = currentPresentation ?: defaultPositionBoxPresentation(viewport, signal)
+        if (handle == PositionBoxHandle.NONE) return base
+        val minDurationMs = 2L * viewport.intervalMs
+        val targetTimeMs = xToTime(viewport, targetX)
+        return when (handle) {
+            PositionBoxHandle.RIGHT -> base.copy(
+                endTimeMs = max(targetTimeMs, base.startTimeMs + minDurationMs)
+            )
+            PositionBoxHandle.LEFT -> base.copy(
+                startTimeMs = min(targetTimeMs, base.endTimeMs - minDurationMs)
+            )
+            PositionBoxHandle.NONE -> base
+        }
+    }
+
+    /**
+     * Computes exact TradingView-style Position Box screen geometry from canonical signal anchors
+     * plus optional horizontal-only drawing presentation overrides.
+     * - Vertical levels (Entry, SL, TP1, TP2, TP3) remain strictly immutable from TradeSignal.
+     * - Horizontal edges use presentation startTimeMs / endTimeMs when customized, else canonical defaults.
+     */
+    fun computePositionBoxGeometry(
+        viewport: ChartViewport,
+        signal: TradeSignal,
+        presentation: PositionBoxPresentation? = null
+    ): PositionBoxGeometry {
+        val minDurationMs = 2L * viewport.intervalMs
+        val effectiveStartMs: Long
+        val effectiveEndMs: Long
+        val minScaledWidth: Float
+
+        if (presentation != null) {
+            effectiveStartMs = min(presentation.startTimeMs, presentation.endTimeMs - minDurationMs)
+            effectiveEndMs = max(presentation.endTimeMs, effectiveStartMs + minDurationMs)
+            minScaledWidth = viewport.barStep * 2f
+        } else {
+            effectiveStartMs = signal.anchorTimeMs
+            val defaultSpanMs = 24L * viewport.intervalMs
+            val lastCandleTime = viewport.candles.lastOrNull()?.openTimeMs ?: signal.anchorTimeMs
+            effectiveEndMs = if (signal.status.isTerminalOutcome && signal.outcomeTimestampMs != null) {
+                max(signal.outcomeTimestampMs, signal.anchorTimeMs)
+            } else {
+                max(signal.boxEndTimeMs ?: (signal.anchorTimeMs + defaultSpanMs), lastCandleTime)
+            }
+            minScaledWidth = viewport.barStep * 4f
+        }
+
+        val startX = timeToX(viewport, effectiveStartMs)
+        val rawEndX = timeToX(viewport, effectiveEndMs)
         val endX = max(rawEndX, startX + minScaledWidth)
 
         val yEntry = priceToY(viewport, signal.entryPrice)
@@ -355,6 +440,65 @@ object ChartCoordinateMapper {
             profitBottom = profitBottom,
             riskTop = riskTop,
             riskBottom = riskBottom
+        )
+    }
+
+    /**
+     * Computes dashed Live Price Movement Tracking Line connecting the original immutable entry anchor
+     * to the current live market price / latest candle (when ACTIVE/TP1_HIT/TP2_HIT), or freezing at
+     * the final verified outcome point (when TP3_HIT/STOP_LOSS_HIT/BREAKEVEN).
+     * Returns null for CONDITIONAL, INVALIDATED, EXPIRED, AMBIGUOUS, and UNVERIFIED states.
+     */
+    fun computeTrackingLineGeometry(
+        viewport: ChartViewport,
+        signal: TradeSignal,
+        liveMarketPrice: Double?
+    ): TrackingLineGeometry? {
+        val isLiveTracking = when (signal.status) {
+            SignalStatus.ACTIVE,
+            SignalStatus.TP1_HIT,
+            SignalStatus.TP2_HIT -> true
+
+            SignalStatus.TP3_HIT,
+            SignalStatus.STOP_LOSS_HIT,
+            SignalStatus.BREAKEVEN -> false
+
+            SignalStatus.CONDITIONAL,
+            SignalStatus.INVALIDATED,
+            SignalStatus.EXPIRED,
+            SignalStatus.AMBIGUOUS,
+            SignalStatus.UNVERIFIED -> return null
+        }
+
+        val entryPrice = signal.actualEntryPrice ?: signal.entryPrice
+        val entryTimeMs = if (signal.executionType == EntryExecutionType.MARKET_ENTRY) {
+            signal.anchorTimeMs
+        } else {
+            signal.entryActivatedAtMs ?: signal.anchorTimeMs
+        }
+
+        val lastCandle = viewport.candles.lastOrNull()
+        val trackedTimeMs: Long
+        val trackedPrice: Double
+        if (isLiveTracking) {
+            if (lastCandle == null) return null
+            trackedTimeMs = lastCandle.openTimeMs
+            trackedPrice = liveMarketPrice ?: lastCandle.close
+        } else {
+            trackedTimeMs = signal.outcomeTimestampMs ?: lastCandle?.openTimeMs ?: entryTimeMs
+            trackedPrice = signal.outcomePrice ?: entryPrice
+        }
+
+        return TrackingLineGeometry(
+            startX = timeToX(viewport, entryTimeMs),
+            startY = priceToY(viewport, entryPrice),
+            endX = timeToX(viewport, trackedTimeMs),
+            endY = priceToY(viewport, trackedPrice),
+            isLiveTracking = isLiveTracking,
+            entryTimeMs = entryTimeMs,
+            entryPrice = entryPrice,
+            trackedTimeMs = trackedTimeMs,
+            trackedPrice = trackedPrice
         )
     }
 }

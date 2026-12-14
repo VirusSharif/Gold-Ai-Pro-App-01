@@ -3,8 +3,12 @@ package com.example.ui.chart
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.awaitTouchSlopOrCancellation
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.gestures.drag
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
@@ -60,6 +64,7 @@ import com.example.data.local.TerminalSettings
 import com.example.domain.model.Candle
 import com.example.domain.model.ChartDrawing
 import com.example.domain.model.DrawingToolType
+import com.example.domain.model.PositionBoxPresentation
 import com.example.domain.model.SignalStatus
 import com.example.domain.model.Timeframe
 import com.example.domain.model.TradeSignal
@@ -106,7 +111,12 @@ fun FinancialChartCanvas(
     onSelectDrawing: (String?) -> Unit,
     onCommitDrawing: (ChartDrawing) -> Unit,
     onRequestTextAnnotation: (timeMs: Long, price: Double) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    liveMarketPrice: Double? = null,
+    positionBoxPresentations: Map<String, PositionBoxPresentation> = emptyMap(),
+    selectedPositionBoxSignalId: String? = null,
+    onSelectPositionBox: (String?) -> Unit = {},
+    onUpdatePositionBoxPresentation: (PositionBoxPresentation) -> Unit = {}
 ) {
     val textMeasurer = rememberTextMeasurer()
 
@@ -128,6 +138,7 @@ fun FinancialChartCanvas(
     var crosshairOffset by remember { mutableStateOf<Offset?>(null) }
     var canvasSizePx by remember { mutableStateOf(Size(900f, 600f)) }
     var pendingAnchor by remember(activeTool, symbol, timeframe) { mutableStateOf<PendingAnchor?>(null) }
+    var draggingBoxPresentation by remember(symbol, timeframe) { mutableStateOf<PositionBoxPresentation?>(null) }
 
     val density = LocalDensity.current
     val timeFmt = remember(timeframe) {
@@ -202,6 +213,20 @@ fun FinancialChartCanvas(
         val minPrice = activeViewport.minPrice
         val maxPrice = activeViewport.maxPrice
 
+        val isDisplayableSignal = activeSignal != null &&
+            activeSignal.status != SignalStatus.INVALIDATED &&
+            activeSignal.status != SignalStatus.EXPIRED
+        val isBoxSelected = isDisplayableSignal &&
+            showSignalBox &&
+            selectedPositionBoxSignalId == activeSignal?.id
+        val effectiveBoxPresentation = if (activeSignal != null) {
+            if (draggingBoxPresentation?.signalId == activeSignal.id) {
+                draggingBoxPresentation
+            } else {
+                positionBoxPresentations[activeSignal.id]
+            }
+        } else null
+
         val currentCandles by rememberUpdatedState(candles)
         val currentStartBar by rememberUpdatedState(startBar)
         val currentVisibleBars by rememberUpdatedState(clampedVisible)
@@ -214,11 +239,98 @@ fun FinancialChartCanvas(
         val currentSelectedDrawingId by rememberUpdatedState(selectedDrawingId)
         val currentDrawings by rememberUpdatedState(drawings)
         val currentShowManualDrawings by rememberUpdatedState(showManualDrawings)
+        val currentActiveSignal by rememberUpdatedState(activeSignal)
+        val currentShowSignalBox by rememberUpdatedState(showSignalBox)
+        val currentIsBoxSelected by rememberUpdatedState(isBoxSelected)
+        val currentEffectiveBoxPresentation by rememberUpdatedState(effectiveBoxPresentation)
 
         Canvas(
             modifier = Modifier
                 .fillMaxSize()
                 .onSizeChanged { canvasSizePx = Size(it.width.toFloat().coerceAtLeast(100f), it.height.toFloat().coerceAtLeast(100f)) }
+                .pointerInput(symbol, timeframe) {
+                    // Dedicated horizontal-only drag handler for selected AI Position Box handles.
+                    // Never adjusts vertical price levels and leaves chart zoom/pan untouched elsewhere.
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        val sig = currentActiveSignal
+                        if (!currentIsBoxSelected || sig == null || !currentShowSignalBox || currentActiveTool != DrawingToolType.SELECT) {
+                            return@awaitEachGesture
+                        }
+
+                        val chartWidth = (size.width - 76.dp.toPx()).coerceAtLeast(100f)
+                        val chartHeight = (size.height - 24.dp.toPx()).coerceAtLeast(100f)
+                        val vp = ChartViewport(
+                            candles = currentCandles,
+                            startBar = currentStartBar,
+                            visibleBars = currentVisibleBars,
+                            minPrice = currentMinPrice,
+                            maxPrice = currentMaxPrice,
+                            chartWidth = chartWidth,
+                            chartHeight = chartHeight,
+                            intervalMs = timeframe.intervalMs
+                        )
+                        val pres = currentEffectiveBoxPresentation
+                        val geom = ChartCoordinateMapper.computePositionBoxGeometry(vp, sig, pres)
+                        val hitRadius = 28.dp.toPx()
+                        val vMargin = 18.dp.toPx()
+                        val inVertSpan = down.position.y in (geom.boxTop - vMargin)..(geom.boxBottom + vMargin)
+                        val distRight = abs(down.position.x - geom.endX)
+                        val distLeft = abs(down.position.x - geom.startX)
+
+                        val hitHandle = when {
+                            !inVertSpan -> PositionBoxHandle.NONE
+                            distRight <= hitRadius && distLeft <= hitRadius ->
+                                if (distRight <= distLeft) PositionBoxHandle.RIGHT else PositionBoxHandle.LEFT
+                            distRight <= hitRadius -> PositionBoxHandle.RIGHT
+                            distLeft <= hitRadius -> PositionBoxHandle.LEFT
+                            else -> PositionBoxHandle.NONE
+                        }
+                        if (hitHandle == PositionBoxHandle.NONE) return@awaitEachGesture
+
+                        val slopChange = awaitTouchSlopOrCancellation(down.id) { change, _ ->
+                            change.consume()
+                        } ?: return@awaitEachGesture
+
+                        var latestPres = ChartCoordinateMapper.resizePositionBoxHorizontally(
+                            viewport = vp,
+                            signal = sig,
+                            currentPresentation = pres,
+                            handle = hitHandle,
+                            targetX = slopChange.position.x.coerceIn(0f, chartWidth)
+                        )
+                        draggingBoxPresentation = latestPres
+
+                        drag(slopChange.id) { change ->
+                            if (this@awaitEachGesture.currentEvent.changes.count { it.pressed } > 1) {
+                                return@drag
+                            }
+                            change.consume()
+                            val clampedX = change.position.x.coerceIn(0f, chartWidth)
+                            val liveVp = ChartViewport(
+                                candles = currentCandles,
+                                startBar = currentStartBar,
+                                visibleBars = currentVisibleBars,
+                                minPrice = currentMinPrice,
+                                maxPrice = currentMaxPrice,
+                                chartWidth = chartWidth,
+                                chartHeight = chartHeight,
+                                intervalMs = timeframe.intervalMs
+                            )
+                            latestPres = ChartCoordinateMapper.resizePositionBoxHorizontally(
+                                viewport = liveVp,
+                                signal = sig,
+                                currentPresentation = latestPres,
+                                handle = hitHandle,
+                                targetX = clampedX
+                            )
+                            draggingBoxPresentation = latestPres
+                        }
+
+                        onUpdatePositionBoxPresentation(latestPres)
+                        draggingBoxPresentation = null
+                    }
+                }
                 .pointerInput(symbol, timeframe) {
                     detectTapGestures(
                         onDoubleTap = {
@@ -245,6 +357,7 @@ fun FinancialChartCanvas(
                             val chartHeight = (size.height - 24.dp.toPx()).coerceAtLeast(100f)
                             if (pos.x > chartWidth || pos.y > chartHeight) {
                                 crosshairOffset = null
+                                onSelectPositionBox(null)
                                 return@detectTapGestures
                             }
 
@@ -292,11 +405,47 @@ fun FinancialChartCanvas(
 
                                 if (hit != null) {
                                     onSelectDrawing(hit.id)
+                                    onSelectPositionBox(null)
                                     crosshairOffset = null
-                                } else {
-                                    onSelectDrawing(null)
-                                    crosshairOffset = if (crosshairOffset != null) null else pos
+                                    return@detectTapGestures
                                 }
+
+                                val sig = currentActiveSignal
+                                val sigVisible = sig != null &&
+                                    sig.status != SignalStatus.INVALIDATED &&
+                                    sig.status != SignalStatus.EXPIRED &&
+                                    currentShowSignalBox
+                                if (sigVisible && sig != null) {
+                                    val geom = ChartCoordinateMapper.computePositionBoxGeometry(vp, sig, currentEffectiveBoxPresentation)
+                                    val knobRadius = 24.dp.toPx()
+                                    val tappedHandleKnob = currentIsBoxSelected && (
+                                        hypot(pos.x - geom.endX, pos.y - geom.yEntry) <= knobRadius ||
+                                            hypot(pos.x - geom.startX, pos.y - geom.yEntry) <= knobRadius
+                                        )
+                                    if (tappedHandleKnob) {
+                                        crosshairOffset = null
+                                        return@detectTapGestures
+                                    }
+                                    if (currentIsBoxSelected) {
+                                        // Deselect active position box cleanly without selecting underlying candlesticks
+                                        onSelectPositionBox(null)
+                                        onSelectDrawing(null)
+                                        crosshairOffset = null
+                                        return@detectTapGestures
+                                    }
+                                    val inBox = pos.x in (geom.startX - 8.dp.toPx())..(geom.endX + 8.dp.toPx()) &&
+                                        pos.y in (geom.boxTop - 6.dp.toPx())..(geom.boxBottom + 6.dp.toPx())
+                                    if (inBox) {
+                                        onSelectPositionBox(sig.id)
+                                        onSelectDrawing(null)
+                                        crosshairOffset = null
+                                        return@detectTapGestures
+                                    }
+                                }
+
+                                onSelectDrawing(null)
+                                onSelectPositionBox(null)
+                                crosshairOffset = if (crosshairOffset != null) null else pos
                                 return@detectTapGestures
                             }
 
@@ -569,7 +718,16 @@ fun FinancialChartCanvas(
                     }
                 }
 
-                // 3. Clean Institutional Candlesticks (Historical + Live)
+                // 3. Position Box shaded zones (behind candles so candlesticks remain unobstructed)
+                if (isDisplayableSignal && showSignalBox) {
+                    drawSignalPositionBoxZones(
+                        signal = activeSignal!!,
+                        presentation = effectiveBoxPresentation,
+                        viewport = viewport
+                    )
+                }
+
+                // 4. Clean Institutional Candlesticks (Historical + Live)
                 for (idx in firstDrawIdx..lastDrawIdx) {
                     val c = candles[idx]
                     val x = ChartCoordinateMapper.candleCenterX(viewport, idx)
@@ -591,15 +749,19 @@ fun FinancialChartCanvas(
                     )
                 }
 
-                // 4. Time-Price Anchored Position Box (TradingView Long/Short Position behavior)
-                val isDisplayableSignal = activeSignal != null &&
-                    activeSignal.status != SignalStatus.INVALIDATED &&
-                    activeSignal.status != SignalStatus.EXPIRED
+                // 5. Position Box level lines, tags, interactive resize handles, and Live Price Movement Tracking Line
                 if (isDisplayableSignal && showSignalBox) {
-                    drawSignalPositionBoxContent(
+                    drawSignalPositionBoxOverlay(
                         signal = activeSignal!!,
+                        presentation = effectiveBoxPresentation,
+                        isSelected = isBoxSelected,
                         viewport = viewport,
                         textMeasurer = textMeasurer
+                    )
+                    drawTrackingLineContent(
+                        signal = activeSignal,
+                        liveMarketPrice = liveMarketPrice,
+                        viewport = viewport
                     )
                 }
 
@@ -895,18 +1057,17 @@ private fun ChartControlPill(
     }
 }
 
-private fun DrawScope.drawSignalPositionBoxContent(
+private fun DrawScope.drawSignalPositionBoxZones(
     signal: TradeSignal,
-    viewport: ChartViewport,
-    textMeasurer: TextMeasurer
+    presentation: PositionBoxPresentation?,
+    viewport: ChartViewport
 ) {
-    val geom = ChartCoordinateMapper.computePositionBoxGeometry(viewport, signal)
+    val geom = ChartCoordinateMapper.computePositionBoxGeometry(viewport, signal, presentation)
     // Skip drawing if the anchored box has scrolled completely off-screen horizontally
     if (geom.endX < 0f || geom.startX > viewport.chartWidth) return
 
     val isConditional = signal.status == SignalStatus.CONDITIONAL
     val isSlHit = signal.status == SignalStatus.STOP_LOSS_HIT
-    val isUnverifiedOrAmbiguous = signal.status == SignalStatus.AMBIGUOUS || signal.status == SignalStatus.UNVERIFIED
     val profitZoneAlpha = when {
         isSlHit -> 0.06f
         isConditional -> 0.09f
@@ -935,6 +1096,21 @@ private fun DrawScope.drawSignalPositionBoxContent(
             size = Size(geom.boxWidth, geom.riskBottom - geom.riskTop)
         )
     }
+}
+
+private fun DrawScope.drawSignalPositionBoxOverlay(
+    signal: TradeSignal,
+    presentation: PositionBoxPresentation?,
+    isSelected: Boolean,
+    viewport: ChartViewport,
+    textMeasurer: TextMeasurer
+) {
+    val geom = ChartCoordinateMapper.computePositionBoxGeometry(viewport, signal, presentation)
+    // Skip drawing if the anchored box has scrolled completely off-screen horizontally
+    if (geom.endX < 0f || geom.startX > viewport.chartWidth) return
+
+    val isSlHit = signal.status == SignalStatus.STOP_LOSS_HIT
+    val isUnverifiedOrAmbiguous = signal.status == SignalStatus.AMBIGUOUS || signal.status == SignalStatus.UNVERIFIED
 
     val entryColor = when {
         isSlHit -> BearishRed
@@ -968,6 +1144,67 @@ private fun DrawScope.drawSignalPositionBoxContent(
     drawLevelLine(geom.yTp1, if (signal.tp1Hit) "TP1✓" else "TP1", BullishGreen)
     drawLevelLine(geom.yTp2, if (signal.tp2Hit) "TP2✓" else "TP2", BullishGreen)
     drawLevelLine(geom.yTp3, if (signal.tp3Hit) "TP3✓" else "TP3", BullishGreen)
+
+    // Interactive horizontal-only resize handles shown strictly when Position Box is selected
+    if (isSelected) {
+        val topClamped = geom.boxTop.coerceIn(0f, viewport.chartHeight)
+        val botClamped = geom.boxBottom.coerceIn(0f, viewport.chartHeight)
+        val handleY = geom.yEntry.coerceIn(12.dp.toPx(), (viewport.chartHeight - 12.dp.toPx()).coerceAtLeast(12.dp.toPx()))
+        val handleOuterR = 8.dp.toPx()
+        val handleInnerR = 4.5.dp.toPx()
+
+        for (edgeX in listOf(geom.startX, geom.endX)) {
+            if (edgeX in -handleOuterR..(viewport.chartWidth + handleOuterR)) {
+                drawLine(
+                    color = InstitutionalGold.copy(alpha = 0.85f),
+                    start = Offset(edgeX, topClamped),
+                    end = Offset(edgeX, botClamped),
+                    strokeWidth = 2.2f
+                )
+                drawCircle(
+                    color = InstitutionalGold,
+                    radius = handleOuterR,
+                    center = Offset(edgeX, handleY)
+                )
+                drawCircle(
+                    color = ObsidianBg,
+                    radius = handleInnerR,
+                    center = Offset(edgeX, handleY)
+                )
+            }
+        }
+    }
+}
+
+private fun DrawScope.drawTrackingLineContent(
+    signal: TradeSignal,
+    liveMarketPrice: Double?,
+    viewport: ChartViewport
+) {
+    val track = ChartCoordinateMapper.computeTrackingLineGeometry(viewport, signal, liveMarketPrice) ?: return
+    val lineColor = if (track.isLiveTracking) {
+        Color(0xFFD1D4DC).copy(alpha = 0.82f)
+    } else {
+        Color(0xFF9EA4B0).copy(alpha = 0.65f)
+    }
+
+    drawLine(
+        color = lineColor,
+        start = Offset(track.startX, track.startY),
+        end = Offset(track.endX, track.endY),
+        strokeWidth = 2.2f,
+        pathEffect = PathEffect.dashPathEffect(floatArrayOf(8f, 6f))
+    )
+    drawCircle(
+        color = lineColor,
+        radius = 3.dp.toPx(),
+        center = Offset(track.startX, track.startY)
+    )
+    drawCircle(
+        color = if (track.isLiveTracking) InstitutionalGold.copy(alpha = 0.9f) else lineColor,
+        radius = 3.dp.toPx(),
+        center = Offset(track.endX, track.endY)
+    )
 }
 
 private fun DrawScope.drawSignalAxisBadges(
