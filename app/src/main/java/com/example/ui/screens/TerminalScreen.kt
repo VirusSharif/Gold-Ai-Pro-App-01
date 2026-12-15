@@ -467,56 +467,59 @@ fun TerminalScreen(
                     .fillMaxWidth()
                     .testTag("bottom_signal_strip")
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
-                ) {
-                    if (activeSig != null) {
-                        val isBuy = activeSig.direction == SignalDirection.BUY
-                        val badgeCol = when (activeSig.status) {
-                            SignalStatus.STOP_LOSS_HIT, SignalStatus.INVALIDATED -> BearishRed
-                            SignalStatus.CONDITIONAL, SignalStatus.BREAKEVEN -> InstitutionalGold
-                            SignalStatus.AMBIGUOUS, SignalStatus.UNVERIFIED -> AmberWarning
-                            SignalStatus.EXPIRED -> TextMuted
-                            else -> if (isBuy) BullishGreen else BearishRed
-                        }
-                        val badgeBg = when (activeSig.status) {
-                            SignalStatus.STOP_LOSS_HIT, SignalStatus.INVALIDATED -> BearishRedDim
-                            SignalStatus.CONDITIONAL, SignalStatus.BREAKEVEN,
-                            SignalStatus.AMBIGUOUS, SignalStatus.UNVERIFIED -> InstitutionalGoldDim
-                            SignalStatus.EXPIRED -> ElevatedSurface
-                            else -> if (isBuy) BullishGreenDim else BearishRedDim
-                        }
-                        Surface(
-                            color = badgeBg,
-                            shape = RoundedCornerShape(4.dp)
-                        ) {
+                Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        if (activeSig != null) {
+                            val isBuy = activeSig.direction == SignalDirection.BUY
+                            val badgeCol = when (activeSig.status) {
+                                SignalStatus.STOP_LOSS_HIT, SignalStatus.INVALIDATED -> BearishRed
+                                SignalStatus.ENTRY_TRIGGERED -> CyanAccent
+                                SignalStatus.CONDITIONAL, SignalStatus.BREAKEVEN -> InstitutionalGold
+                                SignalStatus.AMBIGUOUS, SignalStatus.UNVERIFIED -> AmberWarning
+                                SignalStatus.EXPIRED -> TextMuted
+                                else -> if (isBuy) BullishGreen else BearishRed
+                            }
+                            val badgeBg = when (activeSig.status) {
+                                SignalStatus.STOP_LOSS_HIT, SignalStatus.INVALIDATED -> BearishRedDim
+                                SignalStatus.ENTRY_TRIGGERED -> ElevatedSurface
+                                SignalStatus.CONDITIONAL, SignalStatus.BREAKEVEN,
+                                SignalStatus.AMBIGUOUS, SignalStatus.UNVERIFIED -> InstitutionalGoldDim
+                                SignalStatus.EXPIRED -> ElevatedSurface
+                                else -> if (isBuy) BullishGreenDim else BearishRedDim
+                            }
+                            Surface(
+                                color = badgeBg,
+                                shape = RoundedCornerShape(4.dp)
+                            ) {
+                                Text(
+                                    text = "[${activeSig.setupModel.code}] ${activeSig.direction.label} • ${activeSig.status.label}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = badgeCol,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
+                                )
+                            }
+                            Spacer(Modifier.width(8.dp))
+                            val dec = uiState.selectedSymbol.priceDecimals
                             Text(
-                                text = "[${activeSig.setupModel.code}] ${activeSig.direction.label} • ${activeSig.status.label}",
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.Bold,
-                                color = badgeCol,
-                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
+                                text = "${activeSig.executionTimeframe.label} E:${formatPrice(activeSig.entryPrice, dec)} SL:${formatPrice(activeSig.stopLoss, dec)} TP1:${formatPrice(activeSig.tp1, dec)} (${String.format(Locale.US, "%.1f", activeSig.riskRewardTp1)}R)",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = TextPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
                             )
-                        }
-                        Spacer(Modifier.width(8.dp))
-                        val dec = uiState.selectedSymbol.priceDecimals
-                        Text(
-                            text = "${activeSig.executionTimeframe.label} E:${formatPrice(activeSig.entryPrice, dec)} SL:${formatPrice(activeSig.stopLoss, dec)} TP1:${formatPrice(activeSig.tp1, dec)} (${String.format(Locale.US, "%.1f", activeSig.riskRewardTp1)}R)",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = TextPrimary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f)
-                        )
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            text = "${activeSig.scoreBreakdown.totalScore}/100",
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.Bold,
-                            color = InstitutionalGold
-                        )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = "${activeSig.scoreBreakdown.totalScore}/100",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = InstitutionalGold
+                            )
                     } else if (bullScen != null || bearScen != null) {
                         val bullActive = bullScen?.state == ProactiveSetupState.WAITING_FOR_TRIGGER || bullScen?.state == ProactiveSetupState.SETUP_PREPARED
                         val bearActive = bearScen?.state == ProactiveSetupState.WAITING_FOR_TRIGGER || bearScen?.state == ProactiveSetupState.SETUP_PREPARED
@@ -601,6 +604,18 @@ fun TerminalScreen(
                             style = MaterialTheme.typography.bodySmall,
                             color = TextSecondary,
                             modifier = Modifier.weight(1f)
+                        )
+                    }
+                    }
+                    if (activeSig != null && activeSig.statusExplanation.isNotBlank()) {
+                        Spacer(Modifier.height(3.dp))
+                        Text(
+                            text = activeSig.statusExplanation,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (activeSig.isFeedStaleOrDisconnected) AmberWarning else TextSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.testTag("bottom_signal_explanation")
                         )
                     }
                 }

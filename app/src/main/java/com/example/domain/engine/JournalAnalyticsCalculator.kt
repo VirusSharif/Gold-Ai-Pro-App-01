@@ -46,6 +46,7 @@ object JournalAnalyticsCalculator {
             .filter {
                 it.wasExecuted &&
                     it.outcome != TradeOutcome.CONDITIONAL &&
+                    it.outcome != TradeOutcome.ENTRY_TRIGGERED &&
                     it.outcome != TradeOutcome.INVALIDATED &&
                     it.outcome != TradeOutcome.EXPIRED
             }

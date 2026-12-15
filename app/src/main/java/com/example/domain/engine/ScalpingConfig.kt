@@ -135,5 +135,7 @@ data class ScalpingEngineConfig(
     val watchScoreThreshold: Int = 60,
     val maxSweepAgeBars1m: Int = 18,
     val maxVolatilityExpansionRatio: Double = 3.4,
-    val signalCooldownMs: Long = 120_000L
+    val signalCooldownMs: Long = 120_000L,
+    val conditionalTriggerMethod: com.example.domain.model.EntryTriggerMethod =
+        com.example.domain.model.EntryTriggerMethod.ZONE_REJECTION_CLOSE
 )

@@ -464,6 +464,7 @@ object ChartCoordinateMapper {
             SignalStatus.BREAKEVEN -> false
 
             SignalStatus.CONDITIONAL,
+            SignalStatus.ENTRY_TRIGGERED,
             SignalStatus.INVALIDATED,
             SignalStatus.EXPIRED,
             SignalStatus.AMBIGUOUS,

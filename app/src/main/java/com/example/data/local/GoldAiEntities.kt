@@ -61,7 +61,8 @@ data class JournalEntryEntity(
     val slFailureAnalysis: String = "",
     val screenshotsJson: String = "[]",
     val partialClosesJson: String = "[]",
-    val progressEventsJson: String = "[]"
+    val progressEventsJson: String = "[]",
+    val signalMetaJson: String = "{}"
 )
 
 @Entity(tableName = "chart_drawings")

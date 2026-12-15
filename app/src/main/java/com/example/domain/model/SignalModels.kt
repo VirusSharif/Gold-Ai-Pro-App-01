@@ -18,9 +18,22 @@ enum class EntryExecutionType(val label: String) {
     CONDITIONAL_ENTRY("CONDITIONAL ENTRY")
 }
 
+enum class EntryTriggerMethod(val label: String, val shortLabel: String) {
+    PRICE_TOUCH("Price Touch", "Touch"),
+    CANDLE_CLOSE_CONFIRMATION("Candle Close Confirmation", "1M Close"),
+    ZONE_REJECTION_CLOSE("Zone Touch + Rejection Close", "Touch+Close")
+}
+
+enum class EntryDirectionMode(val label: String) {
+    AUTO("Auto"),
+    PULLBACK_LIMIT("Pullback Limit"),
+    BREAKOUT_STOP("Breakout / Breakdown Trigger")
+}
+
 enum class SignalStatus(val label: String) {
     CONDITIONAL("CONDITIONAL"),
-    ACTIVE("ACTIVE"),
+    ENTRY_TRIGGERED("ENTRY TRIGGERED"),
+    ACTIVE("EXECUTED"),
     TP1_HIT("TP1 HIT"),
     TP2_HIT("TP2 HIT"),
     TP3_HIT("TP3 HIT"),
@@ -49,6 +62,9 @@ enum class SignalStatus(val label: String) {
             this == BREAKEVEN ||
             this == AMBIGUOUS ||
             this == UNVERIFIED
+
+    val isAwaitingExecution: Boolean
+        get() = this == CONDITIONAL || this == ENTRY_TRIGGERED
 }
 
 enum class ProactiveSetupState(val label: String) {
@@ -288,7 +304,14 @@ data class TradeSignal(
     val tp3HitPrice: Double? = null,
     val tp3HitAtMs: Long? = null,
     val slHitPrice: Double? = null,
-    val slHitAtMs: Long? = null
+    val slHitAtMs: Long? = null,
+    val triggerMethod: EntryTriggerMethod = EntryTriggerMethod.PRICE_TOUCH,
+    val entryDirectionMode: EntryDirectionMode = EntryDirectionMode.AUTO,
+    val entryTriggeredAtMs: Long? = if (status == SignalStatus.ACTIVE) createdAtMs else null,
+    val entryTriggerPrice: Double? = if (status == SignalStatus.ACTIVE) entryPrice else null,
+    val statusExplanation: String = "",
+    val lastFeedTimestampMs: Long? = null,
+    val isFeedStaleOrDisconnected: Boolean = false
 )
 
 data class ProactiveScenario(

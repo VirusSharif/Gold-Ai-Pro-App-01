@@ -77,6 +77,8 @@ fun GoldAiProApp(
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val drawings by viewModel.activeDrawings.collectAsStateWithLifecycle()
     val journalEntries by viewModel.journalEntries.collectAsStateWithLifecycle()
+    val isJournalLoaded by viewModel.isJournalLoaded.collectAsStateWithLifecycle()
+    val journalStorageError by viewModel.journalStorageError.collectAsStateWithLifecycle()
     val performanceStats by viewModel.performanceStats.collectAsStateWithLifecycle()
     val reportPeriod by viewModel.reportPeriod.collectAsStateWithLifecycle()
 
@@ -186,6 +188,10 @@ fun GoldAiProApp(
                         JournalScreen(
                             entries = journalEntries,
                             defaultSymbol = uiState.selectedSymbol.symbol,
+                            isLoading = !isJournalLoaded,
+                            storageError = journalStorageError,
+                            onRetryLoad = viewModel::retryJournalInitialization,
+                            onDismissStorageError = viewModel::dismissJournalStorageError,
                             onUpdateEntry = viewModel::updateJournalEntry,
                             onAddManualTrade = viewModel::addManualJournalTrade,
                             onDeleteEntry = viewModel::deleteJournalEntry
@@ -214,7 +220,8 @@ fun GoldAiProApp(
                             onSaveStrategyParams = viewModel::saveStrategyParams,
                             onSaveOverlayToggles = viewModel::saveOverlayToggles,
                             onSaveScalpingLimits = viewModel::saveScalpingLimits,
-                            onSavePaperTradingSettings = viewModel::savePaperTradingSettings
+                            onSavePaperTradingSettings = viewModel::savePaperTradingSettings,
+                            onSaveConditionalTriggerMethod = viewModel::saveConditionalTriggerMethod
                         )
                     }
                 }

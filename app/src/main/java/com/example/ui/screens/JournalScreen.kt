@@ -55,6 +55,7 @@ import com.example.ui.theme.BorderHairline
 import com.example.ui.theme.BullishGreen
 import com.example.ui.theme.BullishGreenDim
 import com.example.ui.theme.CharcoalSurface
+import com.example.ui.theme.CyanAccent
 import com.example.ui.theme.ElevatedSurface
 import com.example.ui.theme.InstitutionalGold
 import com.example.ui.theme.InstitutionalGoldDim
@@ -90,7 +91,11 @@ fun JournalScreen(
         notes: String
     ) -> Unit,
     onDeleteEntry: (String) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    isLoading: Boolean = false,
+    storageError: String? = null,
+    onRetryLoad: () -> Unit = {},
+    onDismissStorageError: () -> Unit = {}
 ) {
     var filterMode by remember { mutableStateOf(JournalFilterMode.ALL) }
     var symbolFilter by remember { mutableStateOf("ALL") }
@@ -178,7 +183,43 @@ fun JournalScreen(
 
             Spacer(Modifier.height(8.dp))
 
-            if (filtered.isEmpty()) {
+            if (!storageError.isNullOrBlank()) {
+                Surface(
+                    color = BearishRedDim,
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(1.dp, BearishRed.copy(alpha = 0.6f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 8.dp)
+                        .testTag("journal_storage_error_banner")
+                ) {
+                    Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = storageError,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextPrimary
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            TextButton(onClick = onRetryLoad) {
+                                Text("Retry", color = InstitutionalGold)
+                            }
+                            TextButton(onClick = onDismissStorageError) {
+                                Text("Dismiss", color = TextSecondary)
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (isLoading && entries.isEmpty()) {
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Text(
+                        text = "Loading saved journal trades...",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = TextSecondary
+                    )
+                }
+            } else if (filtered.isEmpty()) {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Text(
                         text = "No journal records match your filters yet.",
@@ -220,10 +261,18 @@ fun JournalScreen(
                                             shape = RoundedCornerShape(4.dp)
                                         ) {
                                             Text(
-                                                text = if (!entry.wasExecuted && entry.outcome != TradeOutcome.CONDITIONAL) "SIGNAL ONLY" else entry.finalResult.label,
+                                                text = when {
+                                                    entry.outcome == TradeOutcome.ENTRY_TRIGGERED -> "TRIGGERED"
+                                                    !entry.wasExecuted && entry.outcome != TradeOutcome.CONDITIONAL -> "SIGNAL ONLY"
+                                                    else -> entry.finalResult.label
+                                                },
                                                 style = MaterialTheme.typography.labelSmall,
                                                 fontWeight = FontWeight.Bold,
-                                                color = if (!entry.wasExecuted && entry.outcome != TradeOutcome.CONDITIONAL) TextSecondary else resultBadgeText(entry.finalResult),
+                                                color = when {
+                                                    entry.outcome == TradeOutcome.ENTRY_TRIGGERED -> CyanAccent
+                                                    !entry.wasExecuted && entry.outcome != TradeOutcome.CONDITIONAL -> TextSecondary
+                                                    else -> resultBadgeText(entry.finalResult)
+                                                },
                                                 modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
                                             )
                                         }
@@ -235,6 +284,7 @@ fun JournalScreen(
                                             color = when (entry.outcome) {
                                                 TradeOutcome.TP1_HIT, TradeOutcome.TP2_HIT, TradeOutcome.TP3_HIT -> BullishGreen
                                                 TradeOutcome.SL_HIT -> BearishRed
+                                                TradeOutcome.ENTRY_TRIGGERED -> CyanAccent
                                                 TradeOutcome.CONDITIONAL, TradeOutcome.BREAKEVEN -> InstitutionalGold
                                                 TradeOutcome.AMBIGUOUS, TradeOutcome.UNVERIFIED -> com.example.ui.theme.AmberWarning
                                                 else -> TextSecondary
@@ -461,6 +511,7 @@ private fun AddManualTradeDialog(
     var outcome by remember { mutableStateOf(TradeOutcome.PENDING) }
     var strategy by remember { mutableStateOf("SMC Liquidity Sweep") }
     var notes by remember { mutableStateOf("") }
+    var validationError by remember { mutableStateOf<String?>(null) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -472,11 +523,11 @@ private fun AddManualTradeDialog(
                     FilterChip(selected = direction == SignalDirection.BUY, onClick = { direction = SignalDirection.BUY }, label = { Text("BUY") })
                     FilterChip(selected = direction == SignalDirection.SELL, onClick = { direction = SignalDirection.SELL }, label = { Text("SELL") })
                 }
-                OutlinedTextField(value = symbol, onValueChange = { symbol = it.uppercase() }, label = { Text("Symbol") }, singleLine = true)
-                OutlinedTextField(value = entryTxt, onValueChange = { entryTxt = it }, label = { Text("Entry Price") }, singleLine = true)
-                OutlinedTextField(value = slTxt, onValueChange = { slTxt = it }, label = { Text("Stop Loss") }, singleLine = true)
-                OutlinedTextField(value = tp1Txt, onValueChange = { tp1Txt = it }, label = { Text("Take Profit 1") }, singleLine = true)
-                OutlinedTextField(value = exitTxt, onValueChange = { exitTxt = it }, label = { Text("Exit Price (if closed)") }, singleLine = true)
+                OutlinedTextField(value = symbol, onValueChange = { symbol = it.uppercase(); validationError = null }, label = { Text("Symbol") }, singleLine = true)
+                OutlinedTextField(value = entryTxt, onValueChange = { entryTxt = it; validationError = null }, label = { Text("Entry Price") }, singleLine = true)
+                OutlinedTextField(value = slTxt, onValueChange = { slTxt = it; validationError = null }, label = { Text("Stop Loss") }, singleLine = true)
+                OutlinedTextField(value = tp1Txt, onValueChange = { tp1Txt = it; validationError = null }, label = { Text("Take Profit 1") }, singleLine = true)
+                OutlinedTextField(value = exitTxt, onValueChange = { exitTxt = it; validationError = null }, label = { Text("Exit Price (if closed)") }, singleLine = true)
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     items(TradeOutcome.entries) { out ->
                         FilterChip(selected = outcome == out, onClick = { outcome = out }, label = { Text(out.label, style = MaterialTheme.typography.labelSmall) })
@@ -484,18 +535,45 @@ private fun AddManualTradeDialog(
                 }
                 OutlinedTextField(value = strategy, onValueChange = { strategy = it }, label = { Text("Strategy") }, singleLine = true)
                 OutlinedTextField(value = notes, onValueChange = { notes = it }, label = { Text("Notes") })
+                validationError?.let { msg ->
+                    Text(msg, style = MaterialTheme.typography.labelSmall, color = BearishRed)
+                }
             }
         },
         confirmButton = {
             Button(
                 onClick = {
-                    val ent = entryTxt.toDoubleOrNull() ?: return@Button
-                    val sl = slTxt.toDoubleOrNull() ?: return@Button
-                    val tp1 = tp1Txt.toDoubleOrNull() ?: return@Button
+                    val cleanSym = symbol.trim().uppercase()
+                    val ent = entryTxt.trim().toDoubleOrNull()
+                    val sl = slTxt.trim().toDoubleOrNull()
+                    val tp1 = tp1Txt.trim().toDoubleOrNull()
+                    val exit = exitTxt.trim().takeIf { it.isNotEmpty() }?.toDoubleOrNull()
+                    when {
+                        cleanSym.isBlank() -> {
+                            validationError = "Please enter a trading symbol."
+                            return@Button
+                        }
+                        ent == null || !ent.isFinite() || ent <= 0.0 -> {
+                            validationError = "Enter a valid positive Entry Price."
+                            return@Button
+                        }
+                        sl == null || !sl.isFinite() || sl <= 0.0 -> {
+                            validationError = "Enter a valid positive Stop Loss."
+                            return@Button
+                        }
+                        tp1 == null || !tp1.isFinite() || tp1 <= 0.0 -> {
+                            validationError = "Enter a valid positive Take Profit 1."
+                            return@Button
+                        }
+                        exitTxt.trim().isNotEmpty() && (exit == null || !exit.isFinite() || exit <= 0.0) -> {
+                            validationError = "Exit Price must be a valid positive number."
+                            return@Button
+                        }
+                    }
                     val diff = kotlin.math.abs(tp1 - ent)
                     val tp2 = if (direction == SignalDirection.BUY) tp1 + diff else tp1 - diff
                     val tp3 = if (direction == SignalDirection.BUY) tp1 + diff * 2 else tp1 - diff * 2
-                    onAdd(symbol, direction, ent, sl, tp1, tp2, tp3, exitTxt.toDoubleOrNull(), outcome, strategy, notes)
+                    onAdd(cleanSym, direction, ent, sl, tp1, tp2, tp3, exit, outcome, strategy, notes)
                 },
                 colors = ButtonDefaults.buttonColors(containerColor = InstitutionalGold, contentColor = ObsidianBg)
             ) {

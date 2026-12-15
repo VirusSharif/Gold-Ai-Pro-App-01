@@ -1,5 +1,6 @@
 package com.example.domain.engine
 
+import com.example.domain.model.EntryDirectionMode
 import com.example.domain.model.Candle
 import com.example.domain.model.EntryExecutionType
 import com.example.domain.model.FairValueGap
@@ -42,6 +43,7 @@ object MicroSetupEvaluators {
         val model: ScalpSetupModel,
         val direction: SignalDirection,
         val executionType: EntryExecutionType,
+        val entryDirectionMode: EntryDirectionMode = EntryDirectionMode.AUTO,
         val entryPrice: Double,
         val entryZoneLow: Double,
         val entryZoneHigh: Double,
@@ -191,10 +193,11 @@ object MicroSetupEvaluators {
                 SetupCandidateBlueprint(
                     model = model,
                     direction = direction,
-                    executionType = entryPlan.first,
-                    entryPrice = entryPlan.second,
-                    entryZoneLow = entryPlan.third.first,
-                    entryZoneHigh = entryPlan.third.second,
+                    executionType = entryPlan.executionType,
+                    entryDirectionMode = entryPlan.directionMode,
+                    entryPrice = entryPlan.entryPrice,
+                    entryZoneLow = entryPlan.zoneLow,
+                    entryZoneHigh = entryPlan.zoneHigh,
                     structuralStopAnchor = localExt,
                     sweep = sweep,
                     fvg = nearestFvg,
@@ -204,7 +207,7 @@ object MicroSetupEvaluators {
                     structureLabel = (breakAfterSweep ?: latestBreak)?.let { "${it.type.name.replace("_", " ")} @ ${formatPrice(it.brokenLevel, symbol)}" }
                         ?: "Micro reversal off ${sweep.level.category.shortLabel}",
                     scoreBreakdown = breakdown,
-                    validityText = "${model.label} confirmed at ${formatPrice(entryPlan.second, symbol)}.",
+                    validityText = "${model.label} confirmed at ${formatPrice(entryPlan.entryPrice, symbol)}.",
                     rationaleSummary = "[${model.code}] Swept ${sweep.level.category.shortLabel} @ ${formatPrice(sweep.level.price, symbol)} with ${if (isBuy) "bullish" else "bearish"} rejection."
                 )
             )
@@ -530,6 +533,14 @@ object MicroSetupEvaluators {
         return ReactionMetrics(valid, pts.coerceIn(0, 20))
     }
 
+    private data class ResolvedSweepEntryPlan(
+        val executionType: EntryExecutionType,
+        val directionMode: EntryDirectionMode,
+        val entryPrice: Double,
+        val zoneLow: Double,
+        val zoneHigh: Double
+    )
+
     private fun resolveEntryForSweep(
         isBuy: Boolean,
         lastBar: Candle,
@@ -539,7 +550,7 @@ object MicroSetupEvaluators {
         atr: Double,
         profile: InstrumentScalpingProfile,
         symbol: String
-    ): Triple<EntryExecutionType, Double, Pair<Double, Double>>? {
+    ): ResolvedSweepEntryPlan? {
         val currentPrice = lastBar.close
         val inFvg = fvg != null && currentPrice in (fvg.bottom - atr * 0.25)..(fvg.top + atr * 0.25)
         val inOb = ob != null && currentPrice in (ob.bottom - atr * 0.25)..(ob.top + atr * 0.25)
@@ -548,7 +559,13 @@ object MicroSetupEvaluators {
         if ((inFvg || inOb) && candleRejects) {
             val zLow = fvg?.bottom ?: ob?.bottom ?: (currentPrice - atr * 0.2)
             val zHigh = fvg?.top ?: ob?.top ?: (currentPrice + atr * 0.2)
-            return Triple(EntryExecutionType.MARKET_ENTRY, currentPrice, zLow to zHigh)
+            return ResolvedSweepEntryPlan(
+                executionType = EntryExecutionType.MARKET_ENTRY,
+                directionMode = EntryDirectionMode.AUTO,
+                entryPrice = currentPrice,
+                zoneLow = zLow,
+                zoneHigh = zHigh
+            )
         }
         if (fvg != null && !fvg.isMitigated) {
             val range = (fvg.top - fvg.bottom).coerceAtLeast(0.0)
@@ -556,7 +573,13 @@ object MicroSetupEvaluators {
             if (abs(currentPrice - targetEntry) <= atr * profile.maxConditionalZoneDistAtr &&
                 ((isBuy && targetEntry < currentPrice) || (!isBuy && targetEntry > currentPrice))
             ) {
-                return Triple(EntryExecutionType.CONDITIONAL_ENTRY, targetEntry, fvg.bottom to fvg.top)
+                return ResolvedSweepEntryPlan(
+                    executionType = EntryExecutionType.CONDITIONAL_ENTRY,
+                    directionMode = EntryDirectionMode.PULLBACK_LIMIT,
+                    entryPrice = targetEntry,
+                    zoneLow = fvg.bottom,
+                    zoneHigh = fvg.top
+                )
             }
         }
         if (ob != null && !ob.isMitigated) {
@@ -564,24 +587,34 @@ object MicroSetupEvaluators {
             if (abs(currentPrice - targetEntry) <= atr * profile.maxConditionalZoneDistAtr &&
                 ((isBuy && targetEntry < currentPrice) || (!isBuy && targetEntry > currentPrice))
             ) {
-                return Triple(EntryExecutionType.CONDITIONAL_ENTRY, targetEntry, ob.bottom to ob.top)
+                return ResolvedSweepEntryPlan(
+                    executionType = EntryExecutionType.CONDITIONAL_ENTRY,
+                    directionMode = EntryDirectionMode.PULLBACK_LIMIT,
+                    entryPrice = targetEntry,
+                    zoneLow = ob.bottom,
+                    zoneHigh = ob.top
+                )
             }
         }
         val distFromSweep = abs(currentPrice - sweep.rejectionClosePrice)
         if (distFromSweep > atr * profile.maxEntryChaseAtr) return null
         return if (candleRejects) {
-            Triple(
-                EntryExecutionType.MARKET_ENTRY,
-                currentPrice,
-                min(currentPrice, sweep.level.price) to max(currentPrice, sweep.level.price)
+            ResolvedSweepEntryPlan(
+                executionType = EntryExecutionType.MARKET_ENTRY,
+                directionMode = EntryDirectionMode.AUTO,
+                entryPrice = currentPrice,
+                zoneLow = min(currentPrice, sweep.level.price),
+                zoneHigh = max(currentPrice, sweep.level.price)
             )
         } else {
             val trig = if (isBuy) lastBar.high else lastBar.low
             if (abs(trig - sweep.sweepExtremePrice) > atr * profile.maxSlAtrMultiple) return null
-            Triple(
-                EntryExecutionType.CONDITIONAL_ENTRY,
-                trig,
-                min(trig, sweep.level.price) to max(trig, sweep.level.price)
+            ResolvedSweepEntryPlan(
+                executionType = EntryExecutionType.CONDITIONAL_ENTRY,
+                directionMode = EntryDirectionMode.BREAKOUT_STOP,
+                entryPrice = trig,
+                zoneLow = min(trig, sweep.level.price),
+                zoneHigh = max(trig, sweep.level.price)
             )
         }
     }

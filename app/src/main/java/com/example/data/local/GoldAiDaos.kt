@@ -14,6 +14,9 @@ interface JournalDao {
     @Query("SELECT * FROM journal_entries ORDER BY createdAtMs DESC")
     suspend fun getAllEntriesOnce(): List<JournalEntryEntity>
 
+    @Query("SELECT * FROM journal_entries WHERE id = :id LIMIT 1")
+    suspend fun findById(id: String): JournalEntryEntity?
+
     @Query("SELECT * FROM journal_entries WHERE signalId = :signalId LIMIT 1")
     suspend fun findBySignalId(signalId: String): JournalEntryEntity?
 

@@ -1,11 +1,14 @@
 package com.example.domain.engine
 
 import com.example.domain.model.Candle
+import com.example.domain.model.EntryDirectionMode
 import com.example.domain.model.EntryExecutionType
+import com.example.domain.model.EntryTriggerMethod
 import com.example.domain.model.FinalTradeResult
 import com.example.domain.model.JournalEntry
 import com.example.domain.model.MarketBias
 import com.example.domain.model.PartialCloseEvent
+import com.example.domain.model.ScalpSetupModel
 import com.example.domain.model.ScoreBreakdown
 import com.example.domain.model.SignalClassification
 import com.example.domain.model.SignalDirection
@@ -14,6 +17,8 @@ import com.example.domain.model.Timeframe
 import com.example.domain.model.TradeOutcome
 import com.example.domain.model.TradeProgressEvent
 import com.example.domain.model.TradeSignal
+import com.squareup.moshi.JsonClass
+import com.squareup.moshi.Moshi
 import kotlin.math.abs
 
 /**
@@ -21,7 +26,37 @@ import kotlin.math.abs
  * into a single, progressive, duplicate-free JournalEntry with exact partial closes,
  * spread/slippage costs, remaining position sizing, and post-trade AI reasoning.
  */
+@JsonClass(generateAdapter = true)
+internal data class PersistedSignalMeta(
+    val setupSignature: String? = null,
+    val executionType: String? = null,
+    val triggerMethod: String? = null,
+    val entryDirectionMode: String? = null,
+    val setupModel: String? = null,
+    val anchorTimeMs: Long? = null,
+    val boxEndTimeMs: Long? = null,
+    val expiresAtMs: Long? = null,
+    val entryTriggeredAtMs: Long? = null,
+    val entryTriggerPrice: Double? = null,
+    val marketPriceAtCreation: Double? = null,
+    val entryZoneLow: Double? = null,
+    val entryZoneHigh: Double? = null,
+    val htfBias15m: String? = null,
+    val mtfBias5m: String? = null,
+    val ltfBias3m: String? = null,
+    val liquiditySweepLevel: Double? = null,
+    val liquiditySweepLabel: String? = null,
+    val fvgOrObInfo: String? = null,
+    val invalidationConditions: String? = null,
+    val rationaleSummary: String? = null,
+    val statusExplanation: String? = null
+)
+
 object PaperTradeLifecycleEngine {
+
+    private val metaAdapter by lazy {
+        Moshi.Builder().build().adapter(PersistedSignalMeta::class.java)
+    }
 
     data class PaperAllocationConfig(
         val tp1Pct: Int = 50,
@@ -52,7 +87,7 @@ object PaperTradeLifecycleEngine {
         val mappedOutcome = mapSignalStatusToOutcome(signal.status)
         val isActivated = signal.status.isActivatedTrade && signal.entryActivatedAtMs != null
         val wasExecuted = when {
-            signal.status == SignalStatus.CONDITIONAL -> false
+            signal.status == SignalStatus.CONDITIONAL || signal.status == SignalStatus.ENTRY_TRIGGERED -> false
             signal.status == SignalStatus.INVALIDATED || signal.status == SignalStatus.EXPIRED ->
                 isActivated && (existing?.wasExecuted == true)
             else -> isActivated || (existing?.wasExecuted == true)
@@ -207,7 +242,7 @@ object PaperTradeLifecycleEngine {
         val netUsd = netR * riskUsd
 
         val finalResult = when (mappedOutcome) {
-            TradeOutcome.CONDITIONAL -> FinalTradeResult.OPEN
+            TradeOutcome.CONDITIONAL, TradeOutcome.ENTRY_TRIGGERED -> FinalTradeResult.OPEN
             TradeOutcome.PENDING -> FinalTradeResult.OPEN
             TradeOutcome.TP1_HIT, TradeOutcome.TP2_HIT -> FinalTradeResult.PARTIAL
             TradeOutcome.TP3_HIT -> FinalTradeResult.WIN
@@ -251,6 +286,7 @@ object PaperTradeLifecycleEngine {
             TradeOutcome.MANUALLY_CLOSED -> true
             TradeOutcome.PENDING,
             TradeOutcome.CONDITIONAL,
+            TradeOutcome.ENTRY_TRIGGERED,
             TradeOutcome.TP1_HIT,
             TradeOutcome.TP2_HIT -> remainingPct == 0 && wasExecuted && mappedOutcome != TradeOutcome.PENDING
         }
@@ -332,7 +368,8 @@ object PaperTradeLifecycleEngine {
             slFailureAnalysis = existing?.slFailureAnalysis.orEmpty(),
             screenshots = existing?.screenshots.orEmpty(),
             partialCloses = partialCloses,
-            progressEvents = progressEvents
+            progressEvents = progressEvents,
+            signalMetaJson = encodeSignalMeta(signal)
         )
 
         val tpAnalysis = if (tp1Hit || tp2Hit || tp3Hit) {
@@ -350,36 +387,82 @@ object PaperTradeLifecycleEngine {
     }
 
     /**
-     * Reconstructs an active TradeSignal from a persisted OPEN/TP1_HIT/TP2_HIT JournalEntry
-     * so paper trade tracking resumes immediately after an app restart.
+     * Reconstructs a TradeSignal from a persisted CONDITIONAL, ENTRY_TRIGGERED, OPEN, TP1_HIT, or TP2_HIT JournalEntry
+     * so signal evaluation and paper trade tracking resume losslessly after an app restart.
      */
     fun toRestorableTradeSignal(entry: JournalEntry): TradeSignal? {
-        if (!entry.isStillOpenPaperTrade) return null
+        if (!entry.isRestorableLifecycleSignal) return null
         val sigId = entry.signalId ?: entry.id
-        val status = when {
-            entry.tp2Hit -> SignalStatus.TP2_HIT
-            entry.tp1Hit -> SignalStatus.TP1_HIT
+        val status = when (entry.outcome) {
+            TradeOutcome.CONDITIONAL -> SignalStatus.CONDITIONAL
+            TradeOutcome.ENTRY_TRIGGERED -> SignalStatus.ENTRY_TRIGGERED
+            TradeOutcome.TP2_HIT -> SignalStatus.TP2_HIT
+            TradeOutcome.TP1_HIT -> SignalStatus.TP1_HIT
             else -> SignalStatus.ACTIVE
         }
+        val meta = runCatching {
+            if (entry.signalMetaJson.isNotBlank() && entry.signalMetaJson != "{}") {
+                metaAdapter.fromJson(entry.signalMetaJson)
+            } else null
+        }.getOrNull()
+
         val tf = Timeframe.fromCode(entry.timeframe)
-        val activatedAt = entry.entryActivatedAtMs ?: entry.createdAtMs
+        val activatedAt = if (status.isActivatedTrade) (entry.entryActivatedAtMs ?: entry.createdAtMs) else null
         val entryPrice = entry.actualEntry ?: entry.plannedEntry
         val risk = abs(entryPrice - entry.stopLoss).coerceAtLeast(1e-9)
         val rr1 = abs(entry.tp1 - entryPrice) / risk
         val rr2 = abs(entry.tp2 - entryPrice) / risk
         val rr3 = abs(entry.tp3 - entryPrice) / risk
 
+        val setupSig = meta?.setupSignature?.takeIf { it.isNotBlank() } ?: "RESTORED_${sigId}"
+        val execType = meta?.executionType?.let { raw ->
+            EntryExecutionType.entries.firstOrNull { it.name == raw }
+        } ?: if (status.isAwaitingExecution) EntryExecutionType.CONDITIONAL_ENTRY else EntryExecutionType.MARKET_ENTRY
+        val triggerMethod = meta?.triggerMethod?.let { raw ->
+            EntryTriggerMethod.entries.firstOrNull { it.name == raw }
+        } ?: EntryTriggerMethod.ZONE_REJECTION_CLOSE
+        val dirMode = meta?.entryDirectionMode?.let { raw ->
+            EntryDirectionMode.entries.firstOrNull { it.name == raw }
+        } ?: EntryDirectionMode.AUTO
+        val setupModel = meta?.setupModel?.let { raw ->
+            ScalpSetupModel.entries.firstOrNull { it.name == raw }
+        } ?: ScalpSetupModel.INTERNAL_LIQUIDITY_SWEEP
+        val anchorTimeMs = meta?.anchorTimeMs?.takeIf { it > 0L } ?: entry.createdAtMs
+        val boxEndTimeMs = meta?.boxEndTimeMs?.takeIf { it > 0L }
+        val expiresAtMs = meta?.expiresAtMs?.takeIf { it > entry.createdAtMs }
+            ?: (entry.createdAtMs + 6 * 60 * 60_000L)
+        val entryTriggeredAtMs = meta?.entryTriggeredAtMs?.takeIf { it > 0L }
+            ?: if (status == SignalStatus.ENTRY_TRIGGERED) entry.createdAtMs else activatedAt
+        val entryTriggerPrice = meta?.entryTriggerPrice?.takeIf { it.isFinite() }
+            ?: if (status == SignalStatus.ENTRY_TRIGGERED || status.isActivatedTrade) entryPrice else null
+        val marketAtCreation = meta?.marketPriceAtCreation?.takeIf { it.isFinite() } ?: entry.plannedEntry
+        val zoneLow = meta?.entryZoneLow?.takeIf { it.isFinite() } ?: entry.plannedEntry
+        val zoneHigh = meta?.entryZoneHigh?.takeIf { it.isFinite() } ?: entry.plannedEntry
+        val htf15 = meta?.htfBias15m?.let { r -> MarketBias.entries.firstOrNull { it.name == r } } ?: MarketBias.NEUTRAL
+        val mtf5 = meta?.mtfBias5m?.let { r -> MarketBias.entries.firstOrNull { it.name == r } } ?: MarketBias.NEUTRAL
+        val ltf3 = meta?.ltfBias3m?.let { r -> MarketBias.entries.firstOrNull { it.name == r } } ?: MarketBias.NEUTRAL
+        val sweepLevel = meta?.liquiditySweepLevel?.takeIf { it.isFinite() }
+        val sweepLabel = meta?.liquiditySweepLabel?.takeIf { it.isNotBlank() }
+            ?: if (status.isAwaitingExecution) "Restored conditional signal" else "Restored active paper trade"
+        val fvgInfo = meta?.fvgOrObInfo.orEmpty()
+        val statusExplanation = meta?.statusExplanation?.takeIf { it.isNotBlank() }
+            ?: entry.outcomeVerificationNote
+            ?: if (status.isAwaitingExecution) "Restored ${status.label} signal @ ${entry.plannedEntry}" else "Restored open paper trade"
+
+        val classification = when {
+            status.isAwaitingExecution && entry.direction == SignalDirection.BUY -> SignalClassification.CONDITIONAL_BUY
+            status.isAwaitingExecution && entry.direction == SignalDirection.SELL -> SignalClassification.CONDITIONAL_SELL
+            entry.direction == SignalDirection.BUY -> SignalClassification.CONFIRMED_BUY
+            else -> SignalClassification.CONFIRMED_SELL
+        }
+
         return TradeSignal(
             id = sigId,
-            setupSignature = "RESTORED_${sigId}",
+            setupSignature = setupSig,
             symbol = entry.symbol,
             direction = entry.direction,
-            classification = if (entry.direction == SignalDirection.BUY) {
-                SignalClassification.CONFIRMED_BUY
-            } else {
-                SignalClassification.CONFIRMED_SELL
-            },
-            executionType = EntryExecutionType.MARKET_ENTRY,
+            classification = classification,
+            executionType = execType,
             setupType = entry.strategy,
             entryPrice = entry.plannedEntry,
             stopLoss = entry.stopLoss,
@@ -391,18 +474,18 @@ object PaperTradeLifecycleEngine {
             riskRewardTp3 = rr3,
             analysisTimeframe = tf,
             executionTimeframe = Timeframe.M1,
-            htfBias15m = MarketBias.NEUTRAL,
-            mtfBias5m = MarketBias.NEUTRAL,
-            ltfBias3m = MarketBias.NEUTRAL,
-            liquiditySweepLevel = null,
-            liquiditySweepLabel = "Restored active paper trade",
+            htfBias15m = htf15,
+            mtfBias5m = mtf5,
+            ltfBias3m = ltf3,
+            liquiditySweepLevel = sweepLevel,
+            liquiditySweepLabel = sweepLabel,
             marketStructureConfirmation = entry.analysisSnapshotSummary,
-            fvgOrObInfo = "",
+            fvgOrObInfo = fvgInfo,
             emaConfirmation = "",
             rsiConfirmation = "",
             fibConfluenceInfo = "",
             validityConditions = entry.notes,
-            invalidationConditions = "SL @ ${entry.stopLoss}",
+            invalidationConditions = meta?.invalidationConditions?.takeIf { it.isNotBlank() } ?: "SL @ ${entry.stopLoss}",
             scoreBreakdown = ScoreBreakdown.create6Factor(
                 liquidityContextPts = (entry.score / 4).coerceIn(0, 25),
                 fvgObReactionPts = (entry.score / 5).coerceIn(0, 20),
@@ -413,18 +496,24 @@ object PaperTradeLifecycleEngine {
             ),
             status = status,
             createdAtMs = entry.createdAtMs,
-            anchorTimeMs = entry.createdAtMs,
+            anchorTimeMs = anchorTimeMs,
+            boxEndTimeMs = boxEndTimeMs,
             entryActivatedAtMs = activatedAt,
-            actualEntryPrice = entryPrice,
-            expiresAtMs = activatedAt + 6 * 60 * 60_000L,
+            actualEntryPrice = if (status.isActivatedTrade) entryPrice else null,
+            expiresAtMs = expiresAtMs,
             tp1Hit = entry.tp1Hit,
             tp2Hit = entry.tp2Hit,
             tp3Hit = entry.tp3Hit,
             atr1mAtCreation = entry.atrAtEntry,
             spreadCostAtCreation = entry.executionSpread,
+            setupModel = setupModel,
+            marketPriceAtCreation = marketAtCreation,
+            entryZoneLow = zoneLow,
+            entryZoneHigh = zoneHigh,
+            rationaleSummary = meta?.rationaleSummary?.takeIf { it.isNotBlank() } ?: entry.notes,
             outcomePrice = entry.actualExitPrice,
             outcomeTimestampMs = entry.outcomeTimestampMs,
-            outcomeSourceNote = entry.outcomeVerificationNote ?: "Restored open paper trade",
+            outcomeSourceNote = entry.outcomeVerificationNote ?: "Restored lifecycle state (${status.label})",
             tp1HitPrice = entry.tp1HitPrice,
             tp1HitAtMs = entry.tp1HitAtMs,
             tp2HitPrice = entry.tp2HitPrice,
@@ -432,12 +521,47 @@ object PaperTradeLifecycleEngine {
             tp3HitPrice = entry.tp3HitPrice,
             tp3HitAtMs = entry.tp3HitAtMs,
             slHitPrice = entry.slHitPrice,
-            slHitAtMs = entry.slHitAtMs
+            slHitAtMs = entry.slHitAtMs,
+            triggerMethod = triggerMethod,
+            entryDirectionMode = dirMode,
+            entryTriggeredAtMs = entryTriggeredAtMs,
+            entryTriggerPrice = entryTriggerPrice,
+            statusExplanation = statusExplanation
         )
+    }
+
+    private fun encodeSignalMeta(signal: TradeSignal): String {
+        return metaAdapter.toJson(
+            PersistedSignalMeta(
+                setupSignature = signal.setupSignature,
+                executionType = signal.executionType.name,
+                triggerMethod = signal.triggerMethod.name,
+                entryDirectionMode = signal.entryDirectionMode.name,
+                setupModel = signal.setupModel.name,
+                anchorTimeMs = signal.anchorTimeMs,
+                boxEndTimeMs = signal.boxEndTimeMs,
+                expiresAtMs = signal.expiresAtMs,
+                entryTriggeredAtMs = signal.entryTriggeredAtMs,
+                entryTriggerPrice = signal.entryTriggerPrice,
+                marketPriceAtCreation = signal.marketPriceAtCreation,
+                entryZoneLow = signal.entryZoneLow,
+                entryZoneHigh = signal.entryZoneHigh,
+                htfBias15m = signal.htfBias15m.name,
+                mtfBias5m = signal.mtfBias5m.name,
+                ltfBias3m = signal.ltfBias3m.name,
+                liquiditySweepLevel = signal.liquiditySweepLevel,
+                liquiditySweepLabel = signal.liquiditySweepLabel,
+                fvgOrObInfo = signal.fvgOrObInfo,
+                invalidationConditions = signal.invalidationConditions,
+                rationaleSummary = signal.rationaleSummary,
+                statusExplanation = signal.statusExplanation
+            )
+        ) ?: "{}"
     }
 
     fun mapSignalStatusToOutcome(status: SignalStatus): TradeOutcome = when (status) {
         SignalStatus.CONDITIONAL -> TradeOutcome.CONDITIONAL
+        SignalStatus.ENTRY_TRIGGERED -> TradeOutcome.ENTRY_TRIGGERED
         SignalStatus.ACTIVE -> TradeOutcome.PENDING
         SignalStatus.TP1_HIT -> TradeOutcome.TP1_HIT
         SignalStatus.TP2_HIT -> TradeOutcome.TP2_HIT

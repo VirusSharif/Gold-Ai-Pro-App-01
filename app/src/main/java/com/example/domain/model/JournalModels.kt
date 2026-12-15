@@ -2,6 +2,7 @@ package com.example.domain.model
 
 enum class TradeOutcome(val label: String) {
     CONDITIONAL("CONDITIONAL"),
+    ENTRY_TRIGGERED("ENTRY TRIGGERED"),
     PENDING("OPEN"),
     TP1_HIT("TP1 HIT"),
     TP2_HIT("TP2 HIT"),
@@ -108,7 +109,7 @@ data class JournalEntry(
     val accountRiskUsd: Double = 100.0,
     val realizedPnlUsd: Double = realizedRMultiple * 100.0,
     val finalResult: FinalTradeResult = when (outcome) {
-        TradeOutcome.PENDING, TradeOutcome.CONDITIONAL -> FinalTradeResult.OPEN
+        TradeOutcome.PENDING, TradeOutcome.CONDITIONAL, TradeOutcome.ENTRY_TRIGGERED -> FinalTradeResult.OPEN
         TradeOutcome.TP1_HIT, TradeOutcome.TP2_HIT -> FinalTradeResult.PARTIAL
         TradeOutcome.TP3_HIT -> FinalTradeResult.WIN
         TradeOutcome.SL_HIT -> if (tp1Hit || tp2Hit) {
@@ -138,7 +139,8 @@ data class JournalEntry(
     val slFailureAnalysis: String = "",
     val screenshots: List<TradeScreenshotRecord> = emptyList(),
     val partialCloses: List<PartialCloseEvent> = emptyList(),
-    val progressEvents: List<TradeProgressEvent> = emptyList()
+    val progressEvents: List<TradeProgressEvent> = emptyList(),
+    val signalMetaJson: String = "{}"
 ) {
     val isPartiallyClosedOpen: Boolean
         get() = wasExecuted && (outcome == TradeOutcome.TP1_HIT || outcome == TradeOutcome.TP2_HIT) && remainingQtyPct > 0
@@ -149,6 +151,11 @@ data class JournalEntry(
                 outcome == TradeOutcome.TP1_HIT ||
                 outcome == TradeOutcome.TP2_HIT
             )
+
+    val isRestorableLifecycleSignal: Boolean
+        get() = isStillOpenPaperTrade ||
+            outcome == TradeOutcome.CONDITIONAL ||
+            outcome == TradeOutcome.ENTRY_TRIGGERED
 
     val holdingDurationMs: Long?
         get() {

@@ -71,6 +71,7 @@ import com.example.domain.model.TradeSignal
 import com.example.ui.theme.BearishRed
 import com.example.ui.theme.BorderHairline
 import com.example.ui.theme.BullishGreen
+import com.example.ui.theme.CyanAccent
 import com.example.ui.theme.ElevatedSurface
 import com.example.ui.theme.InstitutionalGold
 import com.example.ui.theme.JetBrainsMonoFamily
@@ -1066,7 +1067,7 @@ private fun DrawScope.drawSignalPositionBoxZones(
     // Skip drawing if the anchored box has scrolled completely off-screen horizontally
     if (geom.endX < 0f || geom.startX > viewport.chartWidth) return
 
-    val isConditional = signal.status == SignalStatus.CONDITIONAL
+    val isConditional = signal.status.isAwaitingExecution
     val isSlHit = signal.status == SignalStatus.STOP_LOSS_HIT
     val profitZoneAlpha = when {
         isSlHit -> 0.06f
@@ -1115,6 +1116,7 @@ private fun DrawScope.drawSignalPositionBoxOverlay(
     val entryColor = when {
         isSlHit -> BearishRed
         isUnverifiedOrAmbiguous -> Color(0xFFFFA726)
+        signal.status == SignalStatus.ENTRY_TRIGGERED -> CyanAccent
         signal.status == SignalStatus.TP1_HIT || signal.status == SignalStatus.TP2_HIT || signal.status == SignalStatus.TP3_HIT -> BullishGreen
         else -> InstitutionalGold
     }
@@ -1140,6 +1142,20 @@ private fun DrawScope.drawSignalPositionBoxOverlay(
     }
 
     drawLevelLine(geom.yEntry, entryTag, entryColor)
+    if (signal.statusExplanation.isNotBlank() && geom.yEntry in -4f..(viewport.chartHeight - 18.dp.toPx())) {
+        val compactWhy = signal.statusExplanation.let { txt ->
+            if (txt.length > 52) txt.take(49) + "..." else txt
+        }
+        drawTagPill(
+            textMeasurer = textMeasurer,
+            text = compactWhy,
+            topLeft = Offset(
+                pillX,
+                (geom.yEntry + 4.dp.toPx()).coerceIn(2f, viewport.chartHeight - 16.dp.toPx())
+            ),
+            color = if (signal.isFeedStaleOrDisconnected) Color(0xFFFFA726) else entryColor.copy(alpha = 0.85f)
+        )
+    }
     drawLevelLine(geom.ySl, slTag, BearishRed)
     drawLevelLine(geom.yTp1, if (signal.tp1Hit) "TP1✓" else "TP1", BullishGreen)
     drawLevelLine(geom.yTp2, if (signal.tp2Hit) "TP2✓" else "TP2", BullishGreen)
@@ -1219,6 +1235,7 @@ private fun DrawScope.drawSignalAxisBadges(
     val entryColor = when {
         isSlHit -> BearishRed
         isUnverifiedOrAmbiguous -> Color(0xFFFFA726)
+        signal.status == SignalStatus.ENTRY_TRIGGERED -> CyanAccent
         signal.status == SignalStatus.TP1_HIT || signal.status == SignalStatus.TP2_HIT || signal.status == SignalStatus.TP3_HIT -> BullishGreen
         else -> InstitutionalGold
     }

@@ -10,6 +10,7 @@ import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.domain.model.EntryTriggerMethod
 import com.example.domain.model.PositionBoxPresentation
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -36,7 +37,8 @@ data class TerminalSettings(
     val paperTp3AllocationPct: Int = 20,
     val paperAccountBalanceUsd: Double = 10_000.0,
     val paperRiskPerTradePct: Double = 1.0,
-    val moveSlToBeAfterTp1: Boolean = false
+    val moveSlToBeAfterTp1: Boolean = false,
+    val conditionalTriggerMethod: EntryTriggerMethod = EntryTriggerMethod.ZONE_REJECTION_CLOSE
 )
 
 class SettingsRepository(private val context: Context) {
@@ -61,6 +63,7 @@ class SettingsRepository(private val context: Context) {
         val PAPER_BALANCE_USD = doublePreferencesKey("paper_balance_usd")
         val PAPER_RISK_PCT = doublePreferencesKey("paper_risk_pct")
         val MOVE_SL_TO_BE_AFTER_TP1 = booleanPreferencesKey("move_sl_to_be_after_tp1")
+        val CONDITIONAL_TRIGGER_METHOD = stringPreferencesKey("conditional_trigger_method")
     }
 
     val settingsFlow: Flow<TerminalSettings> = context.settingsDataStore.data.map { prefs ->
@@ -85,7 +88,10 @@ class SettingsRepository(private val context: Context) {
             paperTp3AllocationPct = rawTp3,
             paperAccountBalanceUsd = (prefs[Keys.PAPER_BALANCE_USD] ?: 10_000.0).coerceIn(100.0, 10_000_000.0),
             paperRiskPerTradePct = (prefs[Keys.PAPER_RISK_PCT] ?: 1.0).coerceIn(0.1, 10.0),
-            moveSlToBeAfterTp1 = prefs[Keys.MOVE_SL_TO_BE_AFTER_TP1] ?: false
+            moveSlToBeAfterTp1 = prefs[Keys.MOVE_SL_TO_BE_AFTER_TP1] ?: false,
+            conditionalTriggerMethod = prefs[Keys.CONDITIONAL_TRIGGER_METHOD]?.let { raw ->
+                EntryTriggerMethod.entries.firstOrNull { it.name == raw }
+            } ?: EntryTriggerMethod.ZONE_REJECTION_CLOSE
         )
     }
 
@@ -150,6 +156,12 @@ class SettingsRepository(private val context: Context) {
             it[Keys.PAPER_BALANCE_USD] = balanceUsd.coerceIn(100.0, 10_000_000.0)
             it[Keys.PAPER_RISK_PCT] = riskPct.coerceIn(0.1, 10.0)
             it[Keys.MOVE_SL_TO_BE_AFTER_TP1] = moveSlToBeAfterTp1
+        }
+    }
+
+    suspend fun updateConditionalTriggerMethod(method: EntryTriggerMethod) {
+        context.settingsDataStore.edit {
+            it[Keys.CONDITIONAL_TRIGGER_METHOD] = method.name
         }
     }
 

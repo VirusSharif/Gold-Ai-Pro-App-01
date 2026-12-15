@@ -343,6 +343,7 @@ private fun ActiveTradeSignalCard(
     val isBuy = active.direction == SignalDirection.BUY
     val accent = when (active.status) {
         SignalStatus.STOP_LOSS_HIT, SignalStatus.INVALIDATED -> BearishRed
+        SignalStatus.ENTRY_TRIGGERED -> CyanAccent
         SignalStatus.CONDITIONAL, SignalStatus.BREAKEVEN -> InstitutionalGold
         SignalStatus.AMBIGUOUS, SignalStatus.UNVERIFIED -> AmberWarning
         else -> if (isBuy) BullishGreen else BearishRed
@@ -406,16 +407,44 @@ private fun ActiveTradeSignalCard(
             )
             Text(
                 text = "Created: ${dtFmt.format(Date(active.createdAtMs))}" +
-                    (active.entryActivatedAtMs?.let { " • Activated: ${dtFmt.format(Date(it))}" } ?: " • Awaiting Entry Activation"),
+                    (active.entryActivatedAtMs?.let { " • Executed: ${dtFmt.format(Date(it))}" }
+                        ?: active.entryTriggeredAtMs?.let { " • Triggered: ${dtFmt.format(Date(it))}" }
+                        ?: " • Awaiting Entry Trigger"),
                 style = MaterialTheme.typography.bodySmall,
                 color = TextSecondary
             )
+            Text(
+                text = "Trigger Rule: ${active.triggerMethod.label} (${active.entryDirectionMode.label})",
+                style = MaterialTheme.typography.labelSmall,
+                color = TextSecondary
+            )
+            if (active.statusExplanation.isNotBlank()) {
+                Surface(
+                    color = ElevatedSurface,
+                    shape = RoundedCornerShape(6.dp),
+                    border = BorderStroke(
+                        1.dp,
+                        (if (active.isFeedStaleOrDisconnected) AmberWarning else accent).copy(alpha = 0.45f)
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 6.dp)
+                        .testTag("signal_status_explanation")
+                ) {
+                    Text(
+                        text = "${active.status.label}: ${active.statusExplanation}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (active.isFeedStaleOrDisconnected) AmberWarning else TextPrimary,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
+                    )
+                }
+            }
             active.outcomeSourceNote?.takeIf { it.isNotBlank() }?.let { note ->
                 Text(
                     text = "Execution Proof: $note",
                     style = MaterialTheme.typography.labelSmall,
                     color = InstitutionalGold,
-                    modifier = Modifier.padding(top = 2.dp)
+                    modifier = Modifier.padding(top = 4.dp)
                 )
             }
 
@@ -443,11 +472,11 @@ private fun ActiveTradeSignalCard(
 
             Spacer(Modifier.height(12.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                val isConditional = active.status == SignalStatus.CONDITIONAL
+                val isAwaitingExecution = active.status.isAwaitingExecution
                 Button(
                     onClick = { onLogExecutedTrade(active) },
                     colors = ButtonDefaults.buttonColors(
-                        containerColor = if (isConditional) InstitutionalGold else BullishGreen,
+                        containerColor = if (isAwaitingExecution) InstitutionalGold else BullishGreen,
                         contentColor = ObsidianBg
                     ),
                     modifier = Modifier
@@ -455,7 +484,11 @@ private fun ActiveTradeSignalCard(
                         .testTag("log_executed_trade_button")
                 ) {
                     Text(
-                        text = if (isConditional) "Save Conditional Snapshot" else "Log Executed Trade",
+                        text = when (active.status) {
+                            SignalStatus.ENTRY_TRIGGERED -> "Save Trigger Snapshot"
+                            SignalStatus.CONDITIONAL -> "Save Conditional Snapshot"
+                            else -> "Log Executed Trade"
+                        },
                         fontWeight = FontWeight.Bold
                     )
                 }

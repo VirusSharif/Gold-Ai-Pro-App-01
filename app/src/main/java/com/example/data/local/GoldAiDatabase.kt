@@ -10,7 +10,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
     entities = [JournalEntryEntity::class, ChartDrawingEntity::class, ForecastEntity::class],
-    version = 4,
+    version = 5,
     exportSchema = false
 )
 abstract class GoldAiDatabase : RoomDatabase() {
@@ -102,6 +102,12 @@ abstract class GoldAiDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE journal_entries ADD COLUMN signalMetaJson TEXT NOT NULL DEFAULT '{}'")
+            }
+        }
+
         fun getInstance(context: Context): GoldAiDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -109,7 +115,8 @@ abstract class GoldAiDatabase : RoomDatabase() {
                     GoldAiDatabase::class.java,
                     "gold_ai_pro_local.db"
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+                    .setJournalMode(JournalMode.TRUNCATE)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
                     .build()
                     .also { INSTANCE = it }
             }

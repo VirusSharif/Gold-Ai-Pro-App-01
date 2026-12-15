@@ -6,8 +6,8 @@
    See https://developer.android.com/about/versions/12/backup-restore
 -->
 <full-backup-content>
-    <!--
-   <include domain="sharedpref" path="."/>
-   <exclude domain="sharedpref" path="device.xml"/>
--->
+    <include domain="database" path="gold_ai_pro_local.db" />
+    <include domain="file" path="journal_permanent_store.json" />
+    <include domain="file" path="trade_screenshots" />
+    <include domain="file" path="datastore" />
 </full-backup-content>

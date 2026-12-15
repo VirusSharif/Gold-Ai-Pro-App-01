@@ -610,6 +610,22 @@ class MultiTimeframeSignalEngine(
         val setupType = "[${bp.model.code}] ${bp.model.label}"
         val setupSig = "${symbol}_${executionTimeframe.code}_${bp.direction.name}_${bp.model.code}_${lastCandle.openTimeMs}"
         val initialStatus = if (isMarketEntry) SignalStatus.ACTIVE else SignalStatus.CONDITIONAL
+        val triggerMethod = if (isMarketEntry) {
+            com.example.domain.model.EntryTriggerMethod.CANDLE_CLOSE_CONFIRMATION
+        } else {
+            config.conditionalTriggerMethod
+        }
+        val initialExplanation = if (isMarketEntry) {
+            "EXECUTED @ ${formatPrice(bp.entryPrice, symbol)} on confirmed ${executionTimeframe.label} close • Tracking TP1/TP2/TP3 & SL"
+        } else {
+            val modeTxt = when (bp.entryDirectionMode) {
+                com.example.domain.model.EntryDirectionMode.PULLBACK_LIMIT ->
+                    if (isBuy) "pullback down <= ${formatPrice(bp.entryPrice, symbol)}" else "pullback up >= ${formatPrice(bp.entryPrice, symbol)}"
+                else ->
+                    if (isBuy) "break >= ${formatPrice(bp.entryPrice, symbol)}" else "break <= ${formatPrice(bp.entryPrice, symbol)}"
+            }
+            "CONDITIONAL: Waiting for $modeTxt (${triggerMethod.shortLabel}; Live: ${formatPrice(lastCandle.close, symbol)})"
+        }
         val barMs = executionTimeframe.intervalMs
         val signal = TradeSignal(
             id = "SIG_${symbol}_${executionTimeframe.code}_${nowMs}_${bp.direction.name}",
@@ -665,7 +681,13 @@ class MultiTimeframeSignalEngine(
             marketPriceAtCreation = lastCandle.close,
             entryZoneLow = bp.entryZoneLow,
             entryZoneHigh = bp.entryZoneHigh,
-            rationaleSummary = bp.rationaleSummary
+            rationaleSummary = bp.rationaleSummary,
+            triggerMethod = triggerMethod,
+            entryDirectionMode = bp.entryDirectionMode,
+            entryTriggeredAtMs = if (isMarketEntry) nowMs else null,
+            entryTriggerPrice = if (isMarketEntry) bp.entryPrice else null,
+            statusExplanation = initialExplanation,
+            lastFeedTimestampMs = lastCandle.closeTimeMs
         )
 
         return DirectionEvaluation(

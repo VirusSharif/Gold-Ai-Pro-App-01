@@ -14,6 +14,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
@@ -33,6 +34,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.data.local.TerminalSettings
+import com.example.domain.model.EntryTriggerMethod
 import com.example.domain.model.HistoricalDiagnostics
 import com.example.domain.model.MarketFeedMeta
 import com.example.ui.theme.BearishRed
@@ -58,7 +60,8 @@ fun SettingsScreen(
     onSaveOverlayToggles: (Boolean, Boolean, Boolean) -> Unit,
     modifier: Modifier = Modifier,
     onSaveScalpingLimits: (Int, Double) -> Unit = { _, _ -> },
-    onSavePaperTradingSettings: (Int, Int, Int, Double, Double, Boolean) -> Unit = { _, _, _, _, _, _ -> }
+    onSavePaperTradingSettings: (Int, Int, Int, Double, Double, Boolean) -> Unit = { _, _, _, _, _, _ -> },
+    onSaveConditionalTriggerMethod: (EntryTriggerMethod) -> Unit = {}
 ) {
     var apiKey by remember(settings.twelveDataApiKey) { mutableStateOf(settings.twelveDataApiKey) }
     var minRr by remember(settings.minRiskReward) { mutableDoubleStateOf(settings.minRiskReward) }
@@ -225,6 +228,31 @@ fun SettingsScreen(
                         onValueChangeFinished = { onSaveScalpingLimits(minScore, maxSlAtr) },
                         valueRange = 60f..90f
                     )
+                    Text(
+                        text = "Conditional Entry Trigger: ${settings.conditionalTriggerMethod.label}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextPrimary
+                    )
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        EntryTriggerMethod.entries.forEach { method ->
+                            FilterChip(
+                                selected = settings.conditionalTriggerMethod == method,
+                                onClick = { onSaveConditionalTriggerMethod(method) },
+                                label = {
+                                    Text(
+                                        text = method.shortLabel,
+                                        style = MaterialTheme.typography.labelSmall
+                                    )
+                                },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("trigger_method_chip_${method.name}")
+                            )
+                        }
+                    }
                 }
             }
         }
