@@ -120,6 +120,9 @@ class MarketDataRepository {
         )
     }
 
+    fun getCachedCandles(symbolCode: String, timeframe: Timeframe): List<Candle> =
+        historyCache[cacheKey(symbolCode, timeframe)]?.snapshot?.candles.orEmpty()
+
     fun invalidateCacheForSymbol(symbolCode: String) {
         val prefix = "$symbolCode|"
         historyCache.keys.filter { it.startsWith(prefix) }.forEach { historyCache.remove(it) }

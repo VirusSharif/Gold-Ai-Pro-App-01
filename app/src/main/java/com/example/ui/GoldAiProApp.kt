@@ -208,7 +208,9 @@ fun GoldAiProApp(
                             diagnostics = uiState.historicalDiagnostics,
                             onSaveTwelveDataKey = viewModel::saveTwelveDataKey,
                             onSaveStrategyParams = viewModel::saveStrategyParams,
-                            onSaveOverlayToggles = viewModel::saveOverlayToggles
+                            onSaveOverlayToggles = viewModel::saveOverlayToggles,
+                            onSaveScalpingLimits = viewModel::saveScalpingLimits,
+                            onSavePaperTradingSettings = viewModel::savePaperTradingSettings
                         )
                     }
                 }

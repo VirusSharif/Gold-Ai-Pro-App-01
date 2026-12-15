@@ -17,6 +17,9 @@ import com.example.data.market.TickValidationResult
 import com.example.domain.engine.JournalAnalyticsCalculator
 import com.example.domain.engine.MarketExecutionTick
 import com.example.domain.engine.MultiTimeframeSignalEngine
+import com.example.domain.engine.PaperTradeLifecycleEngine
+import com.example.domain.engine.ProactiveScenarioPlanner
+import com.example.domain.engine.ScalpingEngineConfig
 import com.example.domain.engine.SignalStateManager
 import com.example.domain.engine.SmcStructureAnalyzer
 import com.example.domain.model.AssetClass
@@ -30,6 +33,7 @@ import com.example.domain.model.JournalEntry
 import com.example.domain.model.MarketFeedMeta
 import com.example.domain.model.MarketSymbol
 import com.example.domain.model.MarketTicker
+import com.example.domain.model.PaperScreenshotEventType
 import com.example.domain.model.PerformanceStats
 import com.example.domain.model.PositionBoxPresentation
 import com.example.domain.model.ReportPeriod
@@ -40,7 +44,9 @@ import com.example.domain.model.Timeframe
 import com.example.domain.model.TimeframeAnalysis
 import com.example.domain.model.TradeOutcome
 import com.example.domain.model.TradeSignal
+import com.example.ui.chart.ChartScreenshotRenderer
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -55,7 +61,9 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 data class TerminalUiState(
     val selectedSymbol: MarketSymbol = SupportedMarkets.find("XAUUSD"),
@@ -73,6 +81,7 @@ data class TerminalUiState(
     val signalResult: SignalEngineResult? = null,
     val isLoadingChart: Boolean = true,
     val isAnalyzing: Boolean = false,
+    val isProactiveScanning: Boolean = false,
     val lastAnalysisCompletedMs: Long? = null,
     val errorMessage: String? = null,
     val activeTool: DrawingToolType = DrawingToolType.SELECT,
@@ -133,7 +142,13 @@ class GoldAiViewModel(application: Application) : AndroidViewModel(application) 
     private var executionM1Job: Job? = null
     private var pollJob: Job? = null
     private var analysisJob: Job? = null
+    private var proactiveScanJob: Job? = null
     private var dailyCacheBySymbol = mutableMapOf<String, List<Candle>>()
+    private val lastScanned1mBucketBySymbol = mutableMapOf<String, Long>()
+    private val lastProactiveScanWallMsBySymbol = mutableMapOf<String, Long>()
+    private val lastSeen1mBucketBySymbol = mutableMapOf<String, Long>()
+    private val cachedM1CandlesBySymbol = ConcurrentHashMap<String, List<Candle>>()
+    private val capturedScreenshotKeys = ConcurrentHashMap.newKeySet<String>()
 
     // Single Source of Truth locks for the active symbol session
     private var activeProviderId: String? = null
@@ -142,17 +157,40 @@ class GoldAiViewModel(application: Application) : AndroidViewModel(application) 
 
     init {
         viewModelScope.launch {
+            // Seed screenshot dedupe keys and restore any open/partial paper trades from Room DB
+            val openPaperEntries = journalRepo.getOpenPaperTradesOnce()
+            openPaperEntries.forEach { entry ->
+                val sigKey = entry.signalId ?: entry.id
+                entry.screenshots.forEach { shot ->
+                    capturedScreenshotKeys.add("${sigKey}_${shot.eventType.name}")
+                }
+            }
+            val restoredSignals = openPaperEntries.mapNotNull { PaperTradeLifecycleEngine.toRestorableTradeSignal(it) }
+            if (restoredSignals.isNotEmpty()) {
+                signalStateManager.restoreSignals(restoredSignals)
+            }
+
             val saved = settingsRepo.settingsFlow.first()
+            signalStateManager.moveSlToBreakevenAfterTp1 = saved.moveSlToBeAfterTp1
             val sym = SupportedMarkets.find(saved.selectedSymbol)
             val tf = Timeframe.fromCode(saved.selectedTimeframe)
+            val restoredActive = signalStateManager.getLockedSignal(sym.symbol)
             _uiState.update {
                 it.copy(
                     selectedSymbol = sym,
                     selectedTimeframe = tf,
-                    isSignalBoxVisibleOnChart = saved.showSignalPositionBox
+                    isSignalBoxVisibleOnChart = saved.showSignalPositionBox,
+                    signalResult = restoredActive?.let { sig ->
+                        SignalEngineResult(sig, null, null, null, null, null, sig.createdAtMs)
+                    } ?: it.signalResult
                 )
             }
             loadMarketAndStartStreams(sym, tf, triggerAnalysis = true)
+        }
+        viewModelScope.launch {
+            settings.collect { s ->
+                signalStateManager.moveSlToBreakevenAfterTp1 = s.moveSlToBeAfterTp1
+            }
         }
         viewModelScope.launch {
             settingsRepo.positionBoxOverridesFlow.collect { overrides ->
@@ -160,13 +198,16 @@ class GoldAiViewModel(application: Application) : AndroidViewModel(application) 
             }
         }
         startFreshnessWatchdog()
+        startOpenPaperTradesMonitor()
     }
 
     fun selectSymbol(symbol: MarketSymbol) {
         if (_uiState.value.selectedSymbol.symbol == symbol.symbol) return
+        proactiveScanJob?.cancel()
         activeProviderId = null
         activeInstrumentCode = null
         activeTickGuard = null
+        lastSeen1mBucketBySymbol.remove(symbol.symbol)
         viewModelScope.launch { settingsRepo.updateSelectedSymbol(symbol.symbol) }
         _uiState.update {
             it.copy(
@@ -198,7 +239,8 @@ class GoldAiViewModel(application: Application) : AndroidViewModel(application) 
                 errorMessage = null
             )
         }
-        loadMarketAndStartStreams(_uiState.value.selectedSymbol, timeframe, triggerAnalysis = false)
+        val shouldScan = timeframe in setOf(Timeframe.M1, Timeframe.M3, Timeframe.M5)
+        loadMarketAndStartStreams(_uiState.value.selectedSymbol, timeframe, triggerAnalysis = shouldScan)
     }
 
     private fun loadMarketAndStartStreams(
@@ -323,6 +365,9 @@ class GoldAiViewModel(application: Application) : AndroidViewModel(application) 
                                         val bucketChanged = prevCandles.lastOrNull()?.openTimeMs != validation.candle.openTimeMs
                                         val updatedCandles = CandleUtils.upsertSingleCandle(prevCandles, validation.candle, 1000)
                                         marketRepo.updateCachedCandle(symbol, timeframe, validation.candle)
+                                        if (timeframe == Timeframe.M1) {
+                                            cachedM1CandlesBySymbol[symbol.symbol] = updatedCandles
+                                        }
 
                                         val prevTicker = _uiState.value.ticker
                                         val newTicker = prevTicker?.copy(
@@ -376,9 +421,29 @@ class GoldAiViewModel(application: Application) : AndroidViewModel(application) 
                                         syncSignalLifecycleToJournal(updatedLocked, prevLocked)
 
                                         val curSigRes = _uiState.value.signalResult
-                                        val updatedSigRes = if (curSigRes != null && updatedLocked != null) {
-                                            curSigRes.copy(activeSignal = updatedLocked)
-                                        } else curSigRes
+                                        val syncedSigRes = if (curSigRes != null) {
+                                            val withLocked = if (updatedLocked != null) {
+                                                curSigRes.copy(activeSignal = updatedLocked)
+                                            } else curSigRes
+                                            // O(1) live-tick monitoring of prepared scenarios (no heavy full history rescan on ticks)
+                                            ProactiveScenarioPlanner.monitorWithLiveTick(
+                                                result = withLocked,
+                                                livePrice = validation.normalizedPrice,
+                                                bid = validation.bid,
+                                                ask = validation.ask,
+                                                nowMs = validation.timestampMs
+                                            )
+                                        } else null
+
+                                        val current1mBucket = (validation.timestampMs / 60_000L) * 60_000L
+                                        val prev1mBucket = lastSeen1mBucketBySymbol[symbol.symbol]
+                                        lastSeen1mBucketBySymbol[symbol.symbol] = current1mBucket
+                                        val closed1mBarBucket: Long? = when {
+                                            timeframe == Timeframe.M1 && validation.candle.isClosed -> validation.candle.openTimeMs
+                                            timeframe == Timeframe.M1 && bucketChanged && prevCandles.isNotEmpty() -> prevCandles.last().openTimeMs
+                                            isQuoteTick && prev1mBucket != null && current1mBucket > prev1mBucket -> prev1mBucket
+                                            else -> null
+                                        }
 
                                         _uiState.update {
                                             it.copy(
@@ -399,8 +464,18 @@ class GoldAiViewModel(application: Application) : AndroidViewModel(application) 
                                                     updateMode = event.freshness.label
                                                 ),
                                                 chartAnalysis = updatedChartSmc,
-                                                signalResult = updatedSigRes
+                                                signalResult = syncedSigRes
                                             )
+                                        }
+
+                                        if (closed1mBarBucket != null) {
+                                            scheduleProactiveClosedBarScan(symbol, closed1mBarBucket)
+                                        } else {
+                                            val enteredZoneNow = (curSigRes?.scannerState != syncedSigRes?.scannerState) &&
+                                                (syncedSigRes?.scannerState == com.example.domain.model.ProactiveSetupState.WAITING_FOR_TRIGGER)
+                                            if (enteredZoneNow) {
+                                                scheduleProactiveClosedBarScan(symbol, current1mBucket)
+                                            }
                                         }
                                     }
                                 }
@@ -464,6 +539,8 @@ class GoldAiViewModel(application: Application) : AndroidViewModel(application) 
                                     )
                                     if (m1Validation is TickValidationResult.Accepted) {
                                         marketRepo.updateCachedCandle(symbol, Timeframe.M1, m1Validation.candle)
+                                        val prevM1 = cachedM1CandlesBySymbol[symbol.symbol].orEmpty()
+                                        cachedM1CandlesBySymbol[symbol.symbol] = CandleUtils.upsertSingleCandle(prevM1, m1Validation.candle, 1000)
                                         val prevSig = signalStateManager.getLockedSignal(symbol.symbol)
                                         val nextSig = signalStateManager.processExecutionCandle(
                                             symbol = symbol.symbol,
@@ -472,8 +549,31 @@ class GoldAiViewModel(application: Application) : AndroidViewModel(application) 
                                         )
                                         syncSignalLifecycleToJournal(nextSig, prevSig)
                                         val curRes = _uiState.value.signalResult
-                                        if (curRes != null && nextSig != null && nextSig != curRes.activeSignal) {
-                                            _uiState.update { it.copy(signalResult = curRes.copy(activeSignal = nextSig)) }
+                                        if (curRes != null) {
+                                            val withLocked = if (nextSig != null && nextSig != curRes.activeSignal) {
+                                                curRes.copy(activeSignal = nextSig)
+                                            } else curRes
+                                            val monitored = ProactiveScenarioPlanner.monitorWithLiveTick(
+                                                result = withLocked,
+                                                livePrice = m1Validation.normalizedPrice,
+                                                bid = m1Validation.bid,
+                                                ask = m1Validation.ask,
+                                                nowMs = m1Validation.timestampMs
+                                            )
+                                            if (monitored != curRes) {
+                                                _uiState.update { it.copy(signalResult = monitored) }
+                                            }
+                                        }
+                                        val curM1Bucket = m1Validation.candle.openTimeMs
+                                        val prevSeenM1 = lastSeen1mBucketBySymbol[symbol.symbol]
+                                        lastSeen1mBucketBySymbol[symbol.symbol] = curM1Bucket
+                                        val closedM1Open = when {
+                                            m1Validation.candle.isClosed -> curM1Bucket
+                                            prevSeenM1 != null && curM1Bucket > prevSeenM1 -> prevSeenM1
+                                            else -> null
+                                        }
+                                        if (closedM1Open != null) {
+                                            scheduleProactiveClosedBarScan(symbol, closedM1Open)
                                         }
                                     }
                                 }
@@ -607,128 +707,203 @@ class GoldAiViewModel(application: Application) : AndroidViewModel(application) 
 
     /**
      * Triggered by the upper-right ANALYZE / REFRESH button.
-     * Uses the exact same locked spot provider as the chart and halts new confirmed
-     * signal generation whenever the feed is STALE, DISCONNECTED, or UNAVAILABLE.
+     * Cancels any in-flight background scan and runs an immediate full rescan.
      */
     fun analyzeAndRefresh() {
         if (_uiState.value.isAnalyzing) return
+        proactiveScanJob?.cancel()
         analysisJob?.cancel()
+        val sym = _uiState.value.selectedSymbol
         analysisJob = viewModelScope.launch {
-            _uiState.update { it.copy(isAnalyzing = true, errorMessage = null) }
-            val state = _uiState.value
-            val symbol = state.selectedSymbol
-            val curSettings = settings.value
+            executeMultiTimeframeScan(symbol = sym, isManual = true)
+        }
+    }
 
-            val lockToUse = if (state.feedMeta.freshness != FeedFreshness.UNAVAILABLE) activeProviderId else null
-            val bundleResult = marketRepo.fetchMultiTimeframeBundle(
-                symbol = symbol,
-                optionalTwelveDataKey = curSettings.twelveDataApiKey,
-                existingM1 = if (state.selectedTimeframe == Timeframe.M1) state.candles else emptyList(),
-                lockedProviderId = lockToUse
-            )
+    /**
+     * Proactive closed-1M-bar scanner: runs once per newly closed 1M candle without
+     * spamming heavy historical analysis on intermediate price ticks.
+     */
+    private fun scheduleProactiveClosedBarScan(symbol: MarketSymbol, closedBarBucketMs: Long) {
+        val st = _uiState.value
+        if (st.selectedSymbol.symbol != symbol.symbol) return
+        if (st.isAnalyzing || proactiveScanJob?.isActive == true) return
+        val lastBar = lastScanned1mBucketBySymbol[symbol.symbol] ?: -1L
+        val now = System.currentTimeMillis()
+        val lastWall = lastProactiveScanWallMsBySymbol[symbol.symbol] ?: 0L
+        if (closedBarBucketMs <= lastBar && (now - lastWall) < 12_000L) return
+        if (now - lastWall < 6_000L) return
 
-            bundleResult.onSuccess { bundle ->
-                val feedIsInvalid = bundle.meta.freshness == FeedFreshness.STALE ||
-                    bundle.meta.freshness == FeedFreshness.DISCONNECTED ||
-                    bundle.meta.freshness == FeedFreshness.UNAVAILABLE ||
-                    !MarketDataValidator.validateInstrumentMapping(symbol, bundle.meta.instrumentCode)
+        lastScanned1mBucketBySymbol[symbol.symbol] = maxOf(lastBar, closedBarBucketMs)
+        lastProactiveScanWallMsBySymbol[symbol.symbol] = now
 
-                if (feedIsInvalid) {
-                    _uiState.update {
+        proactiveScanJob = viewModelScope.launch {
+            executeMultiTimeframeScan(symbol = symbol, isManual = false)
+        }
+    }
+
+    private suspend fun executeMultiTimeframeScan(symbol: MarketSymbol, isManual: Boolean) {
+        _uiState.update {
+            if (isManual) it.copy(isAnalyzing = true, errorMessage = null)
+            else it.copy(isProactiveScanning = true)
+        }
+
+        val state = _uiState.value
+        if (state.selectedSymbol.symbol != symbol.symbol) {
+            _uiState.update { it.copy(isAnalyzing = false, isProactiveScanning = false) }
+            return
+        }
+        val curSettings = settings.value
+
+        val lockToUse = if (state.feedMeta.freshness != FeedFreshness.UNAVAILABLE) activeProviderId else null
+        val bundleResult = marketRepo.fetchMultiTimeframeBundle(
+            symbol = symbol,
+            optionalTwelveDataKey = curSettings.twelveDataApiKey,
+            existingM1 = if (state.selectedTimeframe == Timeframe.M1) state.candles else emptyList(),
+            lockedProviderId = lockToUse
+        )
+
+        bundleResult.onSuccess { bundle ->
+            if (_uiState.value.selectedSymbol.symbol != symbol.symbol) {
+                _uiState.update { it.copy(isAnalyzing = false, isProactiveScanning = false) }
+                return@onSuccess
+            }
+
+            val feedIsInvalid = bundle.meta.freshness == FeedFreshness.STALE ||
+                bundle.meta.freshness == FeedFreshness.DISCONNECTED ||
+                bundle.meta.freshness == FeedFreshness.UNAVAILABLE ||
+                !MarketDataValidator.validateInstrumentMapping(symbol, bundle.meta.instrumentCode)
+
+            if (feedIsInvalid) {
+                _uiState.update {
+                    if (isManual) {
                         it.copy(
                             isAnalyzing = false,
+                            isProactiveScanning = false,
                             feedMeta = bundle.meta,
                             errorMessage = "Signal generation paused: ${symbol.symbol} feed is ${bundle.meta.freshness.label}."
                         )
-                    }
-                    return@onSuccess
-                }
-
-                // If feed was previously unavailable and just recovered, lock the newly validated provider
-                activeProviderId = bundle.meta.providerId
-                activeInstrumentCode = bundle.meta.instrumentCode
-                if (activeTickGuard == null) {
-                    activeTickGuard = TickStreamGuard(symbol, state.selectedTimeframe, bundle.meta.providerId, bundle.meta.instrumentCode)
-                }
-
-                dailyCacheBySymbol[symbol.symbol] = bundle.daily
-
-                // Chart candles MUST come from the exact same validated source
-                val fetchedTfCandles = when (state.selectedTimeframe) {
-                    Timeframe.M1 -> bundle.m1
-                    Timeframe.M3 -> bundle.m3
-                    Timeframe.M5 -> bundle.m5
-                    Timeframe.M15 -> bundle.m15
-                    Timeframe.D1 -> bundle.daily.ifEmpty { state.candles }
-                    else -> marketRepo.fetchSnapshot(
-                        symbol = symbol,
-                        timeframe = state.selectedTimeframe,
-                        limit = 500,
-                        optionalTwelveDataKey = curSettings.twelveDataApiKey,
-                        lockedProviderId = bundle.meta.providerId
-                    ).getOrNull()?.candles ?: state.candles
-                }
-                val chartCandles = if (state.candles.isNotEmpty() && state.feedMeta.providerId == bundle.meta.providerId) {
-                    CandleUtils.mergeAndDeduplicate(state.candles, fetchedTfCandles, 1000)
-                } else {
-                    fetchedTfCandles
-                }
-
-                val chartSmc = SmcStructureAnalyzer.analyzeTimeframe(
-                    timeframe = state.selectedTimeframe,
-                    rawCandles = chartCandles,
-                    dailyCandles = bundle.daily
-                )
-
-                val engine = MultiTimeframeSignalEngine(
-                    minRiskRewardTp1 = curSettings.minRiskReward,
-                    atrStopBufferMultiplier = curSettings.atrStopBufferMultiplier
-                )
-                val rawEngineResult = engine.evaluate(
-                    symbol = symbol.symbol,
-                    m15Candles = bundle.m15,
-                    m5Candles = bundle.m5,
-                    m3Candles = bundle.m3,
-                    m1Candles = bundle.m1,
-                    dailyCandles = bundle.daily
-                )
-                val prevSig = signalStateManager.getLockedSignal(symbol.symbol)
-                val stableResult = signalStateManager.reconcile(
-                    symbol = symbol.symbol,
-                    engineResult = rawEngineResult,
-                    latestExecutionM1Candle = bundle.m1.lastOrNull()
-                )
-
-                val activeSig = stableResult.activeSignal
-                if (activeSig != null && (curSettings.autoSaveSignalsToJournal || activeSig != prevSig)) {
-                    if (curSettings.autoSaveSignalsToJournal) {
-                        journalRepo.syncCanonicalSignal(activeSig, markExecuted = false)
                     } else {
-                        syncSignalLifecycleToJournal(activeSig, prevSig)
+                        it.copy(isProactiveScanning = false)
                     }
                 }
-                if (bundle.m1.isNotEmpty()) {
-                    journalRepo.reconcileMisclassifiedEntries(mapOf(symbol.symbol to bundle.m1))
+                return@onSuccess
+            }
+
+            activeProviderId = bundle.meta.providerId
+            activeInstrumentCode = bundle.meta.instrumentCode
+            if (activeTickGuard == null) {
+                activeTickGuard = TickStreamGuard(symbol, state.selectedTimeframe, bundle.meta.providerId, bundle.meta.instrumentCode)
+            }
+
+            dailyCacheBySymbol[symbol.symbol] = bundle.daily
+
+            val latestState = _uiState.value
+            val fetchedTfCandles = when (latestState.selectedTimeframe) {
+                Timeframe.M1 -> bundle.m1
+                Timeframe.M3 -> bundle.m3
+                Timeframe.M5 -> bundle.m5
+                Timeframe.M15 -> bundle.m15
+                Timeframe.D1 -> bundle.daily.ifEmpty { latestState.candles }
+                else -> marketRepo.fetchSnapshot(
+                    symbol = symbol,
+                    timeframe = latestState.selectedTimeframe,
+                    limit = 500,
+                    optionalTwelveDataKey = curSettings.twelveDataApiKey,
+                    lockedProviderId = bundle.meta.providerId
+                ).getOrNull()?.candles ?: latestState.candles
+            }
+            val chartCandles = if (latestState.candles.isNotEmpty() && latestState.feedMeta.providerId == bundle.meta.providerId) {
+                CandleUtils.mergeAndDeduplicate(latestState.candles, fetchedTfCandles, 1000)
+            } else {
+                fetchedTfCandles
+            }
+
+            val chartSmc = SmcStructureAnalyzer.analyzeTimeframe(
+                timeframe = latestState.selectedTimeframe,
+                rawCandles = chartCandles,
+                dailyCandles = bundle.daily
+            )
+
+            val m30Context = if (latestState.selectedTimeframe == Timeframe.M30 && chartCandles.size >= 15) {
+                chartCandles
+            } else {
+                CandleUtils.aggregateCandles(bundle.m1, Timeframe.M30)
+            }
+
+            val engine = MultiTimeframeSignalEngine(
+                config = ScalpingEngineConfig(
+                    minRiskRewardTp1 = curSettings.minRiskReward,
+                    atrStopBufferMultiplier = curSettings.atrStopBufferMultiplier,
+                    minSlAtrMultiple = curSettings.minSlAtrMultiple,
+                    maxSlAtrMultiple = curSettings.maxSlAtrMultiple,
+                    minScoreThreshold = curSettings.minScoreThreshold
+                )
+            )
+            val execTf = if (latestState.selectedTimeframe in setOf(Timeframe.M1, Timeframe.M3, Timeframe.M5)) {
+                latestState.selectedTimeframe
+            } else {
+                Timeframe.M1
+            }
+            val rawEngineResult = engine.evaluate(
+                symbol = symbol.symbol,
+                m15Candles = bundle.m15,
+                m5Candles = bundle.m5,
+                m3Candles = bundle.m3,
+                m1Candles = bundle.m1,
+                dailyCandles = bundle.daily,
+                m30Candles = m30Context,
+                bid = latestState.ticker?.bid,
+                ask = latestState.ticker?.ask,
+                executionTimeframe = execTf
+            )
+            val prevSig = signalStateManager.getLockedSignal(symbol.symbol)
+            val stableResult = signalStateManager.reconcile(
+                symbol = symbol.symbol,
+                engineResult = rawEngineResult,
+                latestExecutionM1Candle = bundle.m1.lastOrNull()
+            )
+
+            if (bundle.m1.isNotEmpty()) {
+                cachedM1CandlesBySymbol[symbol.symbol] = bundle.m1
+            }
+
+            val activeSig = stableResult.activeSignal
+            if (activeSig != null) {
+                val forceCreate = activeSig.status.isActivatedTrade && activeSig.entryActivatedAtMs != null
+                if (forceCreate || curSettings.autoSaveSignalsToJournal || activeSig != prevSig) {
+                    syncSignalLifecycleToJournal(activeSig, prevSig)
                 }
+            }
+            if (bundle.m1.isNotEmpty()) {
+                journalRepo.reconcileMisclassifiedEntries(mapOf(symbol.symbol to bundle.m1))
+            }
 
-                val now = System.currentTimeMillis()
-                val latestClose = chartCandles.lastOrNull()?.close
-                val updatedTicker = if (latestClose != null) {
-                    state.ticker?.copy(
-                        lastPrice = latestClose,
-                        quoteTimestampMs = bundle.meta.providerTimestampMs.takeIf { it > 0L } ?: now
-                    ) ?: MarketTicker(
-                        symbol = symbol.symbol,
-                        lastPrice = latestClose,
-                        priceChange = 0.0,
-                        priceChangePercent = 0.0,
-                        high24h = chartCandles.maxOf { it.high },
-                        low24h = chartCandles.minOf { it.low },
-                        quoteTimestampMs = bundle.meta.providerTimestampMs.takeIf { it > 0L } ?: now
-                    )
-                } else state.ticker
+            val now = System.currentTimeMillis()
+            bundle.m1.lastOrNull { it.isClosed }?.openTimeMs?.let { lastClosedOpen ->
+                lastScanned1mBucketBySymbol[symbol.symbol] = maxOf(lastScanned1mBucketBySymbol[symbol.symbol] ?: -1L, lastClosedOpen)
+            }
+            lastProactiveScanWallMsBySymbol[symbol.symbol] = now
 
-                _uiState.update {
+            val latestClose = chartCandles.lastOrNull()?.close
+            val updatedTicker = if (latestClose != null) {
+                latestState.ticker?.copy(
+                    lastPrice = if (isManual) latestClose else latestState.ticker.lastPrice,
+                    quoteTimestampMs = bundle.meta.providerTimestampMs.takeIf { it > 0L } ?: now
+                ) ?: MarketTicker(
+                    symbol = symbol.symbol,
+                    lastPrice = latestClose,
+                    priceChange = 0.0,
+                    priceChangePercent = 0.0,
+                    high24h = chartCandles.maxOf { it.high },
+                    low24h = chartCandles.minOf { it.low },
+                    quoteTimestampMs = bundle.meta.providerTimestampMs.takeIf { it > 0L } ?: now
+                )
+            } else latestState.ticker
+
+            _uiState.update {
+                if (it.selectedSymbol.symbol != symbol.symbol) {
+                    it.copy(isAnalyzing = false, isProactiveScanning = false)
+                } else {
                     val keepLiveWs = it.feedMeta.isWebSocketConnected &&
                         it.feedMeta.providerId == bundle.meta.providerId &&
                         it.feedMeta.freshness == FeedFreshness.REALTIME
@@ -741,7 +916,7 @@ class GoldAiViewModel(application: Application) : AndroidViewModel(application) 
                         ),
                         historicalDiagnostics = it.historicalDiagnostics.copy(
                             symbol = symbol.symbol,
-                            timeframeCode = state.selectedTimeframe.code,
+                            timeframeCode = it.selectedTimeframe.code,
                             providerId = bundle.meta.providerId,
                             sourceName = bundle.meta.sourceName,
                             instrumentCode = bundle.meta.instrumentCode,
@@ -754,14 +929,18 @@ class GoldAiViewModel(application: Application) : AndroidViewModel(application) 
                         chartAnalysis = chartSmc,
                         signalResult = stableResult,
                         isAnalyzing = false,
+                        isProactiveScanning = false,
                         lastAnalysisCompletedMs = now,
-                        errorMessage = null
+                        errorMessage = if (isManual) null else it.errorMessage
                     )
                 }
-            }.onFailure { err ->
-                _uiState.update {
+            }
+        }.onFailure { err ->
+            _uiState.update {
+                if (isManual) {
                     it.copy(
                         isAnalyzing = false,
+                        isProactiveScanning = false,
                         feedMeta = it.feedMeta.copy(
                             freshness = if (it.candles.isEmpty()) FeedFreshness.UNAVAILABLE else FeedFreshness.DISCONNECTED,
                             isWebSocketConnected = false,
@@ -769,6 +948,8 @@ class GoldAiViewModel(application: Application) : AndroidViewModel(application) 
                         ),
                         errorMessage = err.message ?: "Analysis paused: unable to validate spot market data."
                     )
+                } else {
+                    it.copy(isProactiveScanning = false)
                 }
             }
         }
@@ -889,8 +1070,55 @@ class GoldAiViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    private fun currentAllocationConfig(): PaperTradeLifecycleEngine.PaperAllocationConfig {
+        val s = settings.value
+        return PaperTradeLifecycleEngine.PaperAllocationConfig(
+            tp1Pct = s.paperTp1AllocationPct,
+            tp2Pct = s.paperTp2AllocationPct,
+            tp3Pct = s.paperTp3AllocationPct,
+            accountBalanceUsd = s.paperAccountBalanceUsd,
+            riskPerTradePct = s.paperRiskPerTradePct
+        )
+    }
+
+    private fun startOpenPaperTradesMonitor() {
+        viewModelScope.launch {
+            while (isActive) {
+                delay(15_000L)
+                val openEntries = runCatching { journalRepo.getOpenPaperTradesOnce() }.getOrElse { emptyList() }
+                val activeTabSymbol = _uiState.value.selectedSymbol.symbol
+                val key = settings.value.twelveDataApiKey
+                for (entry in openEntries) {
+                    if (entry.symbol == activeTabSymbol) continue
+                    val sig = signalStateManager.getLockedSignal(entry.symbol)
+                        ?: PaperTradeLifecycleEngine.toRestorableTradeSignal(entry)?.also {
+                            signalStateManager.registerSignal(it)
+                        }
+                        ?: continue
+                    val marketSym = SupportedMarkets.find(entry.symbol)
+                    val snap = marketRepo.fetchSnapshot(
+                        symbol = marketSym,
+                        timeframe = Timeframe.M1,
+                        limit = 120,
+                        optionalTwelveDataKey = key,
+                        forceRefresh = true
+                    ).getOrNull() ?: continue
+                    cachedM1CandlesBySymbol[entry.symbol] = snap.candles
+                    val startRef = sig.entryActivatedAtMs ?: sig.createdAtMs
+                    val prev = sig
+                    var latest = sig
+                    snap.candles.filter { it.closeTimeMs >= startRef }.forEach { bar ->
+                        latest = signalStateManager.processExecutionCandle(entry.symbol, bar, Timeframe.M1) ?: latest
+                    }
+                    syncSignalLifecycleToJournal(latest, prev)
+                }
+            }
+        }
+    }
+
     private fun syncSignalLifecycleToJournal(updated: TradeSignal?, prev: TradeSignal?) {
         if (updated == null) return
+        val isActivated = updated.status.isActivatedTrade && updated.entryActivatedAtMs != null
         val changed = prev == null ||
             updated.id != prev.id ||
             updated.status != prev.status ||
@@ -898,13 +1126,120 @@ class GoldAiViewModel(application: Application) : AndroidViewModel(application) 
             updated.tp1Hit != prev.tp1Hit ||
             updated.tp2Hit != prev.tp2Hit ||
             updated.tp3Hit != prev.tp3Hit
-        if (!changed) return
+        val hasUncapturedEntry = isActivated && !capturedScreenshotKeys.contains("${updated.id}_ENTRY")
+        if (!changed && !hasUncapturedEntry) return
 
-        val shouldSync = settings.value.autoSaveSignalsToJournal ||
+        val shouldSync = isActivated ||
+            settings.value.autoSaveSignalsToJournal ||
             journalEntries.value.any { it.signalId == updated.id }
-        if (shouldSync) {
-            viewModelScope.launch {
-                journalRepo.syncCanonicalSignal(updated, markExecuted = false)
+        if (!shouldSync) return
+
+        val chartSnapshotCandles = if (_uiState.value.selectedSymbol.symbol == updated.symbol && _uiState.value.candles.isNotEmpty()) {
+            _uiState.value.candles
+        } else {
+            cachedM1CandlesBySymbol[updated.symbol].orEmpty()
+        }
+        val chartTfSnapshot = if (_uiState.value.selectedSymbol.symbol == updated.symbol) {
+            _uiState.value.selectedTimeframe
+        } else {
+            Timeframe.M1
+        }
+        val m1History = cachedM1CandlesBySymbol[updated.symbol].orEmpty().ifEmpty {
+            marketRepo.getCachedCandles(updated.symbol, Timeframe.M1)
+        }.ifEmpty { chartSnapshotCandles }
+
+        viewModelScope.launch {
+            val syncedEntry = journalRepo.syncCanonicalSignal(
+                signal = updated,
+                markExecuted = false,
+                allocationConfig = currentAllocationConfig(),
+                candlesAfterEntry = m1History
+            ) ?: return@launch
+
+            if (!isActivated) return@launch
+
+            val eventsToCapture = mutableListOf<Triple<PaperScreenshotEventType, Double, Long>>()
+            val existingTypes = syncedEntry.screenshots.map { it.eventType }.toSet()
+
+            if (PaperScreenshotEventType.ENTRY !in existingTypes &&
+                capturedScreenshotKeys.add("${updated.id}_${PaperScreenshotEventType.ENTRY.name}")
+            ) {
+                eventsToCapture.add(
+                    Triple(
+                        PaperScreenshotEventType.ENTRY,
+                        updated.actualEntryPrice ?: updated.entryPrice,
+                        updated.entryActivatedAtMs ?: updated.createdAtMs
+                    )
+                )
+            }
+            if (updated.tp1Hit &&
+                PaperScreenshotEventType.TP1_HIT !in existingTypes &&
+                capturedScreenshotKeys.add("${updated.id}_${PaperScreenshotEventType.TP1_HIT.name}")
+            ) {
+                eventsToCapture.add(
+                    Triple(
+                        PaperScreenshotEventType.TP1_HIT,
+                        updated.tp1HitPrice ?: updated.tp1,
+                        updated.tp1HitAtMs ?: updated.outcomeTimestampMs ?: System.currentTimeMillis()
+                    )
+                )
+            }
+            if (updated.tp2Hit &&
+                PaperScreenshotEventType.TP2_HIT !in existingTypes &&
+                capturedScreenshotKeys.add("${updated.id}_${PaperScreenshotEventType.TP2_HIT.name}")
+            ) {
+                eventsToCapture.add(
+                    Triple(
+                        PaperScreenshotEventType.TP2_HIT,
+                        updated.tp2HitPrice ?: updated.tp2,
+                        updated.tp2HitAtMs ?: updated.outcomeTimestampMs ?: System.currentTimeMillis()
+                    )
+                )
+            }
+            if (updated.tp3Hit &&
+                PaperScreenshotEventType.TP3_HIT !in existingTypes &&
+                capturedScreenshotKeys.add("${updated.id}_${PaperScreenshotEventType.TP3_HIT.name}")
+            ) {
+                eventsToCapture.add(
+                    Triple(
+                        PaperScreenshotEventType.TP3_HIT,
+                        updated.tp3HitPrice ?: updated.tp3,
+                        updated.tp3HitAtMs ?: updated.outcomeTimestampMs ?: System.currentTimeMillis()
+                    )
+                )
+            }
+            if (updated.status == SignalStatus.STOP_LOSS_HIT &&
+                PaperScreenshotEventType.SL_HIT !in existingTypes &&
+                capturedScreenshotKeys.add("${updated.id}_${PaperScreenshotEventType.SL_HIT.name}")
+            ) {
+                eventsToCapture.add(
+                    Triple(
+                        PaperScreenshotEventType.SL_HIT,
+                        updated.slHitPrice ?: updated.outcomePrice ?: updated.stopLoss,
+                        updated.slHitAtMs ?: updated.outcomeTimestampMs ?: System.currentTimeMillis()
+                    )
+                )
+            }
+
+            if (eventsToCapture.isNotEmpty()) {
+                val renderCandles = chartSnapshotCandles.ifEmpty { m1History }
+                for ((evtType, evtPrice, evtTs) in eventsToCapture) {
+                    val record = withContext(Dispatchers.IO) {
+                        ChartScreenshotRenderer.captureTradeEventScreenshot(
+                            context = getApplication(),
+                            tradeId = syncedEntry.id,
+                            signal = updated,
+                            eventType = evtType,
+                            eventPrice = evtPrice,
+                            eventTimestampMs = evtTs,
+                            candles = renderCandles,
+                            timeframe = chartTfSnapshot
+                        )
+                    }
+                    if (record != null) {
+                        journalRepo.attachScreenshot(updated.id, record)
+                    }
+                }
             }
         }
     }
@@ -914,7 +1249,12 @@ class GoldAiViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             val latest = signalStateManager.getLockedSignal(signal.symbol) ?: signal
             val canMarkExecuted = latest.status.isActivatedTrade && latest.entryActivatedAtMs != null
-            journalRepo.syncCanonicalSignal(latest, markExecuted = canMarkExecuted)
+            journalRepo.syncCanonicalSignal(
+                signal = latest,
+                markExecuted = canMarkExecuted,
+                allocationConfig = currentAllocationConfig(),
+                candlesAfterEntry = cachedM1CandlesBySymbol[latest.symbol].orEmpty()
+            )
         }
     }
 
@@ -1004,6 +1344,10 @@ class GoldAiViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch { settingsRepo.updateStrategyParams(minRr, atrBuffer) }
     }
 
+    fun saveScalpingLimits(minScore: Int, maxSlAtr: Double) {
+        viewModelScope.launch { settingsRepo.updateScalpingLimits(minScore, maxSlAtr) }
+    }
+
     fun saveOverlayToggles(
         showVolumeBars: Boolean,
         showSignalBox: Boolean,
@@ -1019,11 +1363,34 @@ class GoldAiViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun savePaperTradingSettings(
+        tp1Pct: Int,
+        tp2Pct: Int,
+        tp3Pct: Int,
+        balanceUsd: Double,
+        riskPct: Double,
+        moveSlToBeAfterTp1: Boolean
+    ) {
+        viewModelScope.launch {
+            settingsRepo.updatePaperTradingSettings(
+                tp1Pct = tp1Pct,
+                tp2Pct = tp2Pct,
+                tp3Pct = tp3Pct,
+                balanceUsd = balanceUsd,
+                riskPct = riskPct,
+                moveSlToBeAfterTp1 = moveSlToBeAfterTp1
+            )
+            signalStateManager.moveSlToBreakevenAfterTp1 = moveSlToBeAfterTp1
+        }
+    }
+
     override fun onCleared() {
         super.onCleared()
         streamJob?.cancel()
         executionM1Job?.cancel()
         pollJob?.cancel()
+        analysisJob?.cancel()
+        proactiveScanJob?.cancel()
         marketRepo.shutdown()
     }
 }

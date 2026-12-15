@@ -111,7 +111,7 @@ fun PerformanceScreen(
         item {
             Text("Performance Analytics", style = MaterialTheme.typography.headlineSmall, color = TextPrimary)
             Text(
-                text = "Metrics reflect verified completed trades (${stats.completedTrades} completed • ${stats.unverifiedOutcomes} unverified • ${stats.totalSignalsGenerated} signals).",
+                text = "Closed trades (${stats.completedTrades}) separated from open (${stats.openExecutedTrades}) & partial (${stats.partiallyCompletedTrades}) paper trades • ${stats.unverifiedOutcomes} unverified.",
                 style = MaterialTheme.typography.bodySmall,
                 color = TextSecondary
             )
@@ -120,7 +120,7 @@ fun PerformanceScreen(
         // Key Institutional Metrics Grid
         item {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                StatCard("Activated Trades", "${stats.totalExecutedTrades} (${stats.openExecutedTrades} open)", TextPrimary, Modifier.weight(1f))
+                StatCard("Paper Trades", "${stats.totalExecutedTrades} (${stats.openExecutedTrades} open / ${stats.partiallyCompletedTrades} partial)", TextPrimary, Modifier.weight(1f))
                 StatCard("Completed / Unverif.", "${stats.completedTrades} / ${stats.unverifiedOutcomes}", InstitutionalGold, Modifier.weight(1f))
             }
         }
@@ -133,7 +133,9 @@ fun PerformanceScreen(
         item {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                 StatCard("Wins / Losses / BE", "${stats.winningTrades} / ${stats.losingTrades} / ${stats.breakevenTrades}", TextPrimary, Modifier.weight(1f))
-                StatCard("Net R-Multiple", "${if (stats.netRMultiple >= 0) "+" else ""}${fmt2(stats.netRMultiple)}R", if (stats.netRMultiple >= 0) BullishGreen else BearishRed, Modifier.weight(1f))
+                val netSign = if (stats.netRMultiple >= 0) "+" else ""
+                val usdSign = if (stats.netPnlUsd >= 0) "+" else "-"
+                StatCard("Net R / P&L", "$netSign${fmt2(stats.netRMultiple)}R ($usdSign$${fmt2(kotlin.math.abs(stats.netPnlUsd))})", if (stats.netRMultiple >= 0) BullishGreen else BearishRed, Modifier.weight(1f))
             }
         }
         item {
@@ -144,14 +146,14 @@ fun PerformanceScreen(
         }
         item {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                StatCard("Avg Planned R:R", "1:${fmt2(stats.averagePlannedRR)}", TextPrimary, Modifier.weight(1f))
-                StatCard("TP1 / TP2 / TP3 / SL", "${fmt0(stats.tp1HitRatePercent)}% / ${fmt0(stats.tp2HitRatePercent)}% / ${fmt0(stats.tp3HitRatePercent)}% / ${fmt0(stats.slHitRatePercent)}%", TextPrimary, Modifier.weight(1f))
+                StatCard("Avg Planned / Realized", "1:${fmt2(stats.averagePlannedRR)} / ${if (stats.averageRealizedRR >= 0) "+" else ""}${fmt2(stats.averageRealizedRR)}R", TextPrimary, Modifier.weight(1f))
+                StatCard("Avg Hold Duration", "${fmt2(stats.avgHoldingMinutes)} min", TextPrimary, Modifier.weight(1f))
             }
         }
         item {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                StatCard("Best Symbol", stats.bestPerformingSymbol ?: "--", BullishGreen, Modifier.weight(1f))
-                StatCard("Worst Symbol", stats.worstPerformingSymbol ?: "--", BearishRed, Modifier.weight(1f))
+                StatCard("TP1 / TP2 / TP3 / SL", "${fmt0(stats.tp1HitRatePercent)}% / ${fmt0(stats.tp2HitRatePercent)}% / ${fmt0(stats.tp3HitRatePercent)}% / ${fmt0(stats.slHitRatePercent)}%", TextPrimary, Modifier.weight(1f))
+                StatCard("Best / Worst", "${stats.bestPerformingSymbol ?: "--"} / ${stats.worstPerformingSymbol ?: "--"}", InstitutionalGold, Modifier.weight(1f))
             }
         }
 
@@ -188,6 +190,74 @@ fun PerformanceScreen(
                             }
                             val lineCol = if (curve.last() >= 0.0) BullishGreen else BearishRed
                             drawPath(path, color = lineCol, style = Stroke(width = 3f))
+                        }
+                    }
+                }
+            }
+        }
+
+        // Symbol-wise Breakdown
+        if (stats.symbolBreakdowns.isNotEmpty()) {
+            item {
+                Text("Symbol Performance", style = MaterialTheme.typography.titleMedium, color = TextPrimary)
+            }
+            items(stats.symbolBreakdowns) { symRow ->
+                Surface(
+                    color = ElevatedSurface,
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(1.dp, BorderHairline),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier.padding(10.dp)
+                    ) {
+                        Column {
+                            Text(symRow.symbol, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = TextPrimary)
+                            Text("${symRow.totalTrades} trades (${symRow.wins}W / ${symRow.losses}L)", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+                        }
+                        Column(horizontalAlignment = androidx.compose.ui.Alignment.End) {
+                            Text("${fmt2(symRow.winRatePercent)}% WR", style = MaterialTheme.typography.labelMedium, color = InstitutionalGold)
+                            val sign = if (symRow.netR >= 0) "+" else ""
+                            Text(
+                                text = "$sign${fmt2(symRow.netR)}R ($${fmt2(symRow.netPnlUsd)})",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (symRow.netR >= 0) BullishGreen else BearishRed
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Strategy-wise Breakdown
+        if (stats.strategyBreakdowns.isNotEmpty()) {
+            item {
+                Text("Strategy / Model Performance", style = MaterialTheme.typography.titleMedium, color = TextPrimary)
+            }
+            items(stats.strategyBreakdowns) { stRow ->
+                Surface(
+                    color = ElevatedSurface,
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(1.dp, BorderHairline),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier.padding(10.dp)
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(stRow.strategy, style = MaterialTheme.typography.titleSmall, color = TextPrimary)
+                            Text("${stRow.totalTrades} trades (${stRow.wins}W / ${stRow.losses}L)", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+                        }
+                        Column(horizontalAlignment = androidx.compose.ui.Alignment.End) {
+                            Text("${fmt2(stRow.winRatePercent)}% WR", style = MaterialTheme.typography.labelMedium, color = InstitutionalGold)
+                            val sign = if (stRow.netR >= 0) "+" else ""
+                            Text(
+                                text = "$sign${fmt2(stRow.netR)}R",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (stRow.netR >= 0) BullishGreen else BearishRed
+                            )
                         }
                     }
                 }

@@ -51,7 +51,9 @@ enum class LiquidityCategory(val shortLabel: String) {
     SESSION_HIGH("SESS H"),
     SESSION_LOW("SESS L"),
     INDUCEMENT("IDM"),
-    INTERNAL("INT LIQ")
+    INTERNAL("INT LIQ"),
+    CONSOLIDATION("RANGE LIQ"),
+    TRENDLINE("TL LIQ")
 }
 
 enum class LiquiditySide {

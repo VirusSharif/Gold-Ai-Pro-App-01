@@ -39,7 +39,7 @@ object JournalAnalyticsCalculator {
         allEntries: List<JournalEntry>,
         period: ReportPeriod = ReportPeriod.ALL
     ): PerformanceStats {
-        val uniqueEntries = allEntries.distinctBy { it.id }
+        val uniqueEntries = allEntries.distinctBy { it.signalId ?: it.id }
         val totalSignals = uniqueEntries.size
 
         val activatedTrades = uniqueEntries
@@ -52,17 +52,20 @@ object JournalAnalyticsCalculator {
             .sortedBy { it.createdAtMs }
 
         val openExecuted = activatedTrades.count { it.outcome == TradeOutcome.PENDING }
+        val partialOpenTrades = activatedTrades.filter { it.isPartiallyClosedOpen }
         val unverifiedCount = uniqueEntries.count {
             it.outcome == TradeOutcome.AMBIGUOUS || it.outcome == TradeOutcome.UNVERIFIED
         }
 
         val completedExecuted = activatedTrades.filter {
-            it.outcome == TradeOutcome.TP1_HIT ||
-                it.outcome == TradeOutcome.TP2_HIT ||
-                it.outcome == TradeOutcome.TP3_HIT ||
-                it.outcome == TradeOutcome.SL_HIT ||
-                it.outcome == TradeOutcome.BREAKEVEN ||
-                it.outcome == TradeOutcome.MANUALLY_CLOSED
+            !it.isPartiallyClosedOpen && (
+                it.outcome == TradeOutcome.TP1_HIT ||
+                    it.outcome == TradeOutcome.TP2_HIT ||
+                    it.outcome == TradeOutcome.TP3_HIT ||
+                    it.outcome == TradeOutcome.SL_HIT ||
+                    it.outcome == TradeOutcome.BREAKEVEN ||
+                    it.outcome == TradeOutcome.MANUALLY_CLOSED
+                )
         }
 
         val wins = completedExecuted.count { isWin(it) }
@@ -73,22 +76,33 @@ object JournalAnalyticsCalculator {
         val winRate = if (totalCompleted > 0) (wins.toDouble() / totalCompleted) * 100.0 else 0.0
         val lossRate = if (totalCompleted > 0) (losses.toDouble() / totalCompleted) * 100.0 else 0.0
 
-        val tp1Count = completedExecuted.count {
-            it.outcome == TradeOutcome.TP1_HIT || it.outcome == TradeOutcome.TP2_HIT || it.outcome == TradeOutcome.TP3_HIT
+        val hitDenominatorTrades = completedExecuted + partialOpenTrades
+        val hitDenominator = hitDenominatorTrades.size
+        val tp1Count = hitDenominatorTrades.count {
+            it.tp1Hit || it.outcome == TradeOutcome.TP1_HIT || it.outcome == TradeOutcome.TP2_HIT || it.outcome == TradeOutcome.TP3_HIT
         }
-        val tp2Count = completedExecuted.count {
-            it.outcome == TradeOutcome.TP2_HIT || it.outcome == TradeOutcome.TP3_HIT
+        val tp2Count = hitDenominatorTrades.count {
+            it.tp2Hit || it.outcome == TradeOutcome.TP2_HIT || it.outcome == TradeOutcome.TP3_HIT
         }
-        val tp3Count = completedExecuted.count { it.outcome == TradeOutcome.TP3_HIT }
-        val slCount = completedExecuted.count { it.outcome == TradeOutcome.SL_HIT }
+        val tp3Count = hitDenominatorTrades.count {
+            it.tp3Hit || it.outcome == TradeOutcome.TP3_HIT
+        }
+        val slCount = completedExecuted.count {
+            it.slHit || it.outcome == TradeOutcome.SL_HIT
+        }
 
-        val tp1Rate = if (totalCompleted > 0) (tp1Count.toDouble() / totalCompleted) * 100.0 else 0.0
-        val tp2Rate = if (totalCompleted > 0) (tp2Count.toDouble() / totalCompleted) * 100.0 else 0.0
-        val tp3Rate = if (totalCompleted > 0) (tp3Count.toDouble() / totalCompleted) * 100.0 else 0.0
+        val tp1Rate = if (hitDenominator > 0) (tp1Count.toDouble() / hitDenominator) * 100.0 else 0.0
+        val tp2Rate = if (hitDenominator > 0) (tp2Count.toDouble() / hitDenominator) * 100.0 else 0.0
+        val tp3Rate = if (hitDenominator > 0) (tp3Count.toDouble() / hitDenominator) * 100.0 else 0.0
         val slRate = if (totalCompleted > 0) (slCount.toDouble() / totalCompleted) * 100.0 else 0.0
 
         val avgPlannedRR = if (activatedTrades.isNotEmpty()) activatedTrades.map { it.riskRewardPlanned }.average() else 0.0
+        val avgRealizedRR = if (totalCompleted > 0) completedExecuted.map { it.realizedRMultiple }.average() else 0.0
         val netR = completedExecuted.sumOf { it.realizedRMultiple }
+        val netUsd = completedExecuted.sumOf { it.realizedPnlUsd }
+
+        val durationsMinutes = completedExecuted.mapNotNull { it.holdingDurationMs?.let { ms -> ms / 60_000.0 } }
+        val avgHoldMinutes = if (durationsMinutes.isNotEmpty()) durationsMinutes.average() else 0.0
 
         val grossProfitR = completedExecuted.filter { it.realizedRMultiple > 0.0 }.sumOf { it.realizedRMultiple }
         val grossLossR = abs(completedExecuted.filter { it.realizedRMultiple < 0.0 }.sumOf { it.realizedRMultiple })
@@ -117,6 +131,40 @@ object JournalAnalyticsCalculator {
         val bestSymbol = bySymbol.maxByOrNull { it.value }?.key
         val worstSymbol = bySymbol.minByOrNull { it.value }?.key
 
+        val symbolRows = activatedTrades.groupBy { it.symbol }.entries.map { (sym, list) ->
+            val comp = list.filter { it in completedExecuted }
+            val w = comp.count { isWin(it) }
+            val l = comp.count { isLoss(it) }
+            val wr = if (comp.isNotEmpty()) (w.toDouble() / comp.size) * 100.0 else 0.0
+            com.example.domain.model.SymbolPerformanceRow(
+                symbol = sym,
+                totalTrades = list.size,
+                completedTrades = comp.size,
+                wins = w,
+                losses = l,
+                winRatePercent = wr,
+                netR = comp.sumOf { it.realizedRMultiple },
+                netPnlUsd = comp.sumOf { it.realizedPnlUsd }
+            )
+        }.sortedByDescending { it.netR }
+
+        val strategyRows = activatedTrades.groupBy { it.strategy.ifBlank { "SMC Scalp" } }.entries.map { (strat, list) ->
+            val comp = list.filter { it in completedExecuted }
+            val w = comp.count { isWin(it) }
+            val l = comp.count { isLoss(it) }
+            val wr = if (comp.isNotEmpty()) (w.toDouble() / comp.size) * 100.0 else 0.0
+            com.example.domain.model.StrategyPerformanceRow(
+                strategy = strat,
+                totalTrades = list.size,
+                completedTrades = comp.size,
+                wins = w,
+                losses = l,
+                winRatePercent = wr,
+                netR = comp.sumOf { it.realizedRMultiple },
+                netPnlUsd = comp.sumOf { it.realizedPnlUsd }
+            )
+        }.sortedByDescending { it.netR }
+
         val breakdowns = buildPeriodBreakdown(completedExecuted, period)
 
         return PerformanceStats(
@@ -141,24 +189,33 @@ object JournalAnalyticsCalculator {
             bestPerformingSymbol = bestSymbol,
             worstPerformingSymbol = worstSymbol,
             equityCurveR = curve,
-            periodBreakdowns = breakdowns
+            periodBreakdowns = breakdowns,
+            partiallyCompletedTrades = partialOpenTrades.size,
+            averageRealizedRR = avgRealizedRR,
+            netPnlUsd = netUsd,
+            avgHoldingMinutes = avgHoldMinutes,
+            symbolBreakdowns = symbolRows,
+            strategyBreakdowns = strategyRows
         )
     }
 
     private fun isWin(entry: JournalEntry): Boolean = when (entry.outcome) {
         TradeOutcome.TP1_HIT, TradeOutcome.TP2_HIT, TradeOutcome.TP3_HIT -> true
+        TradeOutcome.SL_HIT -> (entry.tp1Hit || entry.tp2Hit) && entry.realizedRMultiple > 0.05
+        TradeOutcome.BREAKEVEN -> entry.realizedRMultiple > 0.05
         TradeOutcome.MANUALLY_CLOSED -> entry.realizedRMultiple > 0.05
         else -> false
     }
 
     private fun isLoss(entry: JournalEntry): Boolean = when (entry.outcome) {
-        TradeOutcome.SL_HIT -> true
+        TradeOutcome.SL_HIT -> !(entry.tp1Hit || entry.tp2Hit) || entry.realizedRMultiple < -0.05
         TradeOutcome.MANUALLY_CLOSED -> entry.realizedRMultiple < -0.05
         else -> false
     }
 
     private fun isBreakeven(entry: JournalEntry): Boolean = when (entry.outcome) {
-        TradeOutcome.BREAKEVEN -> true
+        TradeOutcome.BREAKEVEN -> entry.realizedRMultiple in -0.05..0.05
+        TradeOutcome.SL_HIT -> (entry.tp1Hit || entry.tp2Hit) && entry.realizedRMultiple in -0.05..0.05
         TradeOutcome.MANUALLY_CLOSED -> entry.realizedRMultiple in -0.05..0.05
         else -> false
     }

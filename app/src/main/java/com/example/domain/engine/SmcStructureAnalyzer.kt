@@ -17,6 +17,7 @@ import com.example.domain.model.Timeframe
 import com.example.domain.model.TimeframeAnalysis
 import com.example.domain.model.ZoneDirection
 import java.util.Calendar
+import java.util.Locale
 import java.util.TimeZone
 import kotlin.math.abs
 import kotlin.math.max
@@ -31,7 +32,8 @@ object SmcStructureAnalyzer {
     fun analyzeTimeframe(
         timeframe: Timeframe,
         rawCandles: List<Candle>,
-        dailyCandles: List<Candle> = emptyList()
+        dailyCandles: List<Candle> = emptyList(),
+        externalLiquidityPools: List<LiquidityLevel> = emptyList()
     ): TimeframeAnalysis {
         // Closed-candle enforcement for zero repainting
         val closedCandles = extractClosedCandles(rawCandles)
@@ -55,32 +57,40 @@ object SmcStructureAnalyzer {
         val currentAtr = atrSeries.lastOrNull() ?: 1e-4
 
         val pivotSpan = when (timeframe) {
-            Timeframe.M1, Timeframe.M3 -> 3
+            Timeframe.M1 -> 2
+            Timeframe.M3 -> 3
             Timeframe.M5, Timeframe.M15 -> 3
             else -> 2
         }
         val rawSwings = detectSwings(closedCandles, pivotSpan, pivotSpan)
         val taggedSwings = tagMarketStructure(rawSwings)
+        val microSwings = if (timeframe == Timeframe.M1 || timeframe == Timeframe.M3 || timeframe == Timeframe.M5) {
+            detectSwings(closedCandles, 1, 1)
+        } else emptyList()
         val structureBreaks = detectStructureBreaks(closedCandles, taggedSwings, atrSeries)
         val bias = determineBias(taggedSwings, structureBreaks)
 
         val fvgs = detectFairValueGaps(closedCandles, atrSeries)
         val obs = detectOrderBlocks(closedCandles, structureBreaks, atrSeries)
 
-        val liquidityLevels = identifyLiquidityPools(
+        val localLiquidity = identifyLiquidityPools(
+            timeframe = timeframe,
             candles = closedCandles,
             dailyCandles = dailyCandles,
             swings = taggedSwings,
+            microSwings = microSwings,
             atr = currentAtr
         )
+        val combinedPools = (localLiquidity + externalLiquidityPools)
+            .distinctBy { "${it.category}_${String.format(Locale.US, "%.5f", it.price)}" }
 
         val sweeps = detectLiquiditySweeps(
             candles = closedCandles,
-            liquidityLevels = liquidityLevels,
+            liquidityLevels = combinedPools,
             atrSeries = atrSeries
         )
 
-        val updatedLiquidity = markSweptLiquidity(liquidityLevels, sweeps)
+        val updatedLiquidity = markSweptLiquidity(localLiquidity, sweeps)
         val technicals = TechnicalIndicators.buildSnapshot(closedCandles, taggedSwings)
 
         return TimeframeAnalysis(
@@ -257,9 +267,11 @@ object SmcStructureAnalyzer {
     }
 
     private fun identifyLiquidityPools(
+        timeframe: Timeframe,
         candles: List<Candle>,
         dailyCandles: List<Candle>,
         swings: List<SwingPoint>,
+        microSwings: List<SwingPoint>,
         atr: Double
     ): List<LiquidityLevel> {
         val levels = mutableListOf<LiquidityLevel>()
@@ -267,8 +279,8 @@ object SmcStructureAnalyzer {
         val tolerance = max(atr * 0.25, candles.last().close * 0.0003)
 
         // 1. Swing-based BSL, SSL, and Inducement
-        val swingHighs = swings.filter { it.type == SwingType.HIGH }.takeLast(10)
-        val swingLows = swings.filter { it.type == SwingType.LOW }.takeLast(10)
+        val swingHighs = swings.filter { it.type == SwingType.HIGH }.takeLast(12)
+        val swingLows = swings.filter { it.type == SwingType.LOW }.takeLast(12)
 
         swingHighs.forEachIndexed { idx, sp ->
             val isRecentMinor = idx == swingHighs.lastIndex - 1
@@ -459,13 +471,174 @@ object SmcStructureAnalyzer {
             )
         }
 
-        return levels.distinctBy { "${it.category}_${String.format("%.4f", it.price)}" }
+        // 5. Micro & Internal Swings (1-bar pivots on 1M/3M/5M)
+        val recentMicroHighs = microSwings.filter { it.type == SwingType.HIGH }.takeLast(8)
+        val recentMicroLows = microSwings.filter { it.type == SwingType.LOW }.takeLast(8)
+        recentMicroHighs.forEachIndexed { idx, sp ->
+            val cat = if (idx >= recentMicroHighs.lastIndex - 1) LiquidityCategory.INDUCEMENT else LiquidityCategory.INTERNAL
+            levels.add(
+                LiquidityLevel(
+                    id = "MICRO_H_${sp.timeMs}",
+                    category = cat,
+                    side = LiquiditySide.BUY_SIDE,
+                    price = sp.price,
+                    startTimeMs = sp.timeMs,
+                    endTimeMs = lastTime,
+                    isExternal = false,
+                    strength = 1
+                )
+            )
+        }
+        recentMicroLows.forEachIndexed { idx, sp ->
+            val cat = if (idx >= recentMicroLows.lastIndex - 1) LiquidityCategory.INDUCEMENT else LiquidityCategory.INTERNAL
+            levels.add(
+                LiquidityLevel(
+                    id = "MICRO_L_${sp.timeMs}",
+                    category = cat,
+                    side = LiquiditySide.SELL_SIDE,
+                    price = sp.price,
+                    startTimeMs = sp.timeMs,
+                    endTimeMs = lastTime,
+                    isExternal = false,
+                    strength = 1
+                )
+            )
+        }
+
+        // 6. Previous 1M / 3M candle highs & lows (short-term liquidity grabs)
+        if ((timeframe == Timeframe.M1 || timeframe == Timeframe.M3) && candles.size >= 4) {
+            val prevWindow = candles.subList(max(0, candles.size - 4), candles.size - 1)
+            prevWindow.forEach { bar ->
+                levels.add(
+                    LiquidityLevel(
+                        id = "PREV_H_${timeframe.code}_${bar.openTimeMs}",
+                        category = LiquidityCategory.INTERNAL,
+                        side = LiquiditySide.BUY_SIDE,
+                        price = bar.high,
+                        startTimeMs = bar.openTimeMs,
+                        endTimeMs = lastTime,
+                        isExternal = false,
+                        strength = 1
+                    )
+                )
+                levels.add(
+                    LiquidityLevel(
+                        id = "PREV_L_${timeframe.code}_${bar.openTimeMs}",
+                        category = LiquidityCategory.INTERNAL,
+                        side = LiquiditySide.SELL_SIDE,
+                        price = bar.low,
+                        startTimeMs = bar.openTimeMs,
+                        endTimeMs = lastTime,
+                        isExternal = false,
+                        strength = 1
+                    )
+                )
+            }
+        }
+
+        // 7. Local consolidation range liquidity (4-10 bar micro-ranges)
+        if (candles.size >= 10) {
+            val rangeWindow = candles.subList(max(0, candles.size - 11), candles.size - 1)
+            val rHigh = rangeWindow.maxOf { it.high }
+            val rLow = rangeWindow.minOf { it.low }
+            val rangeWidth = rHigh - rLow
+            if (atr > 1e-9 && rangeWidth in (atr * 0.6)..(atr * 3.8)) {
+                val highTouches = rangeWindow.count { abs(rHigh - it.high) <= atr * 0.35 }
+                val lowTouches = rangeWindow.count { abs(it.low - rLow) <= atr * 0.35 }
+                val startT = rangeWindow.first().openTimeMs
+                if (highTouches >= 2) {
+                    levels.add(
+                        LiquidityLevel(
+                            id = "RNG_H_${startT}",
+                            category = LiquidityCategory.CONSOLIDATION,
+                            side = LiquiditySide.BUY_SIDE,
+                            price = rHigh,
+                            startTimeMs = startT,
+                            endTimeMs = lastTime,
+                            isExternal = false,
+                            strength = 2
+                        )
+                    )
+                }
+                if (lowTouches >= 2) {
+                    levels.add(
+                        LiquidityLevel(
+                            id = "RNG_L_${startT}",
+                            category = LiquidityCategory.CONSOLIDATION,
+                            side = LiquiditySide.SELL_SIDE,
+                            price = rLow,
+                            startTimeMs = startT,
+                            endTimeMs = lastTime,
+                            isExternal = false,
+                            strength = 2
+                        )
+                    )
+                }
+            }
+        }
+
+        // 8. Trendline Liquidity (descending swing highs / ascending swing lows projected near current bar)
+        val trendHighSource = (if (swingHighs.size >= 2) swingHighs else recentMicroHighs).takeLast(3)
+        if (trendHighSource.size >= 2) {
+            val h1 = trendHighSource[trendHighSource.size - 2]
+            val h2 = trendHighSource[trendHighSource.size - 1]
+            val idxSpan = (h2.candleIndex - h1.candleIndex).coerceAtLeast(1)
+            val slopePerBar = (h2.price - h1.price) / idxSpan.toDouble()
+            // Descending or flat resistance trendline holding BSL above it
+            if (slopePerBar <= 0.0 && abs(h2.price - h1.price) >= atr * 0.10) {
+                val projIdx = (candles.lastIndex - 1).coerceAtLeast(h2.candleIndex + 1)
+                val projPrice = h2.price + slopePerBar * (projIdx - h2.candleIndex)
+                if (projPrice > 0.0 && abs(candles.last().close - projPrice) <= atr * 4.5) {
+                    levels.add(
+                        LiquidityLevel(
+                            id = "TL_H_${h2.timeMs}",
+                            category = LiquidityCategory.TRENDLINE,
+                            side = LiquiditySide.BUY_SIDE,
+                            price = projPrice,
+                            startTimeMs = h2.timeMs,
+                            endTimeMs = lastTime,
+                            isExternal = false,
+                            strength = 2
+                        )
+                    )
+                }
+            }
+        }
+        val trendLowSource = (if (swingLows.size >= 2) swingLows else recentMicroLows).takeLast(3)
+        if (trendLowSource.size >= 2) {
+            val l1 = trendLowSource[trendLowSource.size - 2]
+            val l2 = trendLowSource[trendLowSource.size - 1]
+            val idxSpan = (l2.candleIndex - l1.candleIndex).coerceAtLeast(1)
+            val slopePerBar = (l2.price - l1.price) / idxSpan.toDouble()
+            // Ascending or flat support trendline holding SSL below it
+            if (slopePerBar >= 0.0 && abs(l2.price - l1.price) >= atr * 0.10) {
+                val projIdx = (candles.lastIndex - 1).coerceAtLeast(l2.candleIndex + 1)
+                val projPrice = l2.price + slopePerBar * (projIdx - l2.candleIndex)
+                if (projPrice > 0.0 && abs(candles.last().close - projPrice) <= atr * 4.5) {
+                    levels.add(
+                        LiquidityLevel(
+                            id = "TL_L_${l2.timeMs}",
+                            category = LiquidityCategory.TRENDLINE,
+                            side = LiquiditySide.SELL_SIDE,
+                            price = projPrice,
+                            startTimeMs = l2.timeMs,
+                            endTimeMs = lastTime,
+                            isExternal = false,
+                            strength = 2
+                        )
+                    )
+                }
+            }
+        }
+
+        return levels.distinctBy { "${it.category}_${String.format(Locale.US, "%.5f", it.price)}" }
     }
 
     /**
      * Genuine Liquidity Sweep Detection:
-     * Validates sweep depth (0.08*ATR..3.0*ATR), closed-candle rejection back inside the level,
-     * wick rejection ratio (>= 0.35), and subsequent displacement confirmation.
+     * Validates sweep depth (0.06*ATR..2.8*ATR), closed-candle rejection back inside the level,
+     * wick rejection ratio (>= 0.32), and subsequent displacement confirmation.
+     * Scans reverse-chronologically per pool so the freshest sweep is captured.
      */
     private fun detectLiquiditySweeps(
         candles: List<Candle>,
@@ -476,7 +649,11 @@ object SmcStructureAnalyzer {
         val lookbackStart = (candles.size - 35).coerceAtLeast(2)
 
         for (lvl in liquidityLevels) {
-            for (i in lookbackStart until candles.size) {
+            val minDepth = if (lvl.isExternal) 0.08 else 0.05
+            val maxDepth = if (lvl.isExternal) 2.20 else 1.85
+            val minWick = if (lvl.isExternal) 0.28 else 0.24
+
+            for (i in (candles.size - 1) downTo lookbackStart) {
                 val c = candles[i]
                 if (c.openTimeMs <= lvl.startTimeMs) continue
                 val atr = atrSeries.getOrElse(i) { 1e-4 }.coerceAtLeast(1e-8)
@@ -487,10 +664,13 @@ object SmcStructureAnalyzer {
                     val depthAtr = penetration / atr
                     val lowerWick = min(c.open, c.close) - c.low
                     val wickRatio = lowerWick / totalRange
-                    val rejectedOnSameCandle = c.close > lvl.price && depthAtr in 0.06..3.2 && wickRatio >= 0.35
+                    val strongReversalClose = c.close > c.open && (c.close - c.low) / totalRange >= 0.55
+                    val rejectedOnSameCandle = c.close > lvl.price &&
+                        depthAtr in minDepth..maxDepth &&
+                        (wickRatio >= minWick || strongReversalClose)
                     val nextCandle = candles.getOrNull(i + 1)
                     val rejectedNextCandle = nextCandle != null &&
-                        depthAtr in 0.08..3.2 &&
+                        depthAtr in minDepth..maxDepth &&
                         c.close <= lvl.price &&
                         nextCandle.close > lvl.price &&
                         nextCandle.close > nextCandle.open
@@ -510,7 +690,7 @@ object SmcStructureAnalyzer {
                                 sweepExtremePrice = c.low,
                                 rejectionClosePrice = confirmCandle.close,
                                 sweepDepthAtr = depthAtr,
-                                wickRejectionRatio = wickRatio,
+                                wickRejectionRatio = max(wickRatio, if (strongReversalClose) 0.35 else 0.0),
                                 side = LiquiditySide.SELL_SIDE,
                                 isConfirmedWithDisplacement = nextDisp
                             )
@@ -522,10 +702,13 @@ object SmcStructureAnalyzer {
                     val depthAtr = penetration / atr
                     val upperWick = c.high - max(c.open, c.close)
                     val wickRatio = upperWick / totalRange
-                    val rejectedOnSameCandle = c.close < lvl.price && depthAtr in 0.06..3.2 && wickRatio >= 0.35
+                    val strongReversalClose = c.close < c.open && (c.high - c.close) / totalRange >= 0.55
+                    val rejectedOnSameCandle = c.close < lvl.price &&
+                        depthAtr in minDepth..maxDepth &&
+                        (wickRatio >= minWick || strongReversalClose)
                     val nextCandle = candles.getOrNull(i + 1)
                     val rejectedNextCandle = nextCandle != null &&
-                        depthAtr in 0.08..3.2 &&
+                        depthAtr in minDepth..maxDepth &&
                         c.close >= lvl.price &&
                         nextCandle.close < lvl.price &&
                         nextCandle.close < nextCandle.open
@@ -545,7 +728,7 @@ object SmcStructureAnalyzer {
                                 sweepExtremePrice = c.high,
                                 rejectionClosePrice = confirmCandle.close,
                                 sweepDepthAtr = depthAtr,
-                                wickRejectionRatio = wickRatio,
+                                wickRejectionRatio = max(wickRatio, if (strongReversalClose) 0.35 else 0.0),
                                 side = LiquiditySide.BUY_SIDE,
                                 isConfirmedWithDisplacement = nextDisp
                             )
@@ -555,7 +738,7 @@ object SmcStructureAnalyzer {
                 }
             }
         }
-        return sweeps.sortedBy { it.sweepCandleIndex }.takeLast(10)
+        return sweeps.sortedBy { it.sweepCandleIndex }.takeLast(16)
     }
 
     private fun markSweptLiquidity(
@@ -586,7 +769,7 @@ object SmcStructureAnalyzer {
             val c2 = candles[i]
             val atr = atrSeries.getOrElse(i - 1) { 1e-4 }
             val disp = TechnicalIndicators.isDisplacementCandle(c1, atr)
-            val minGap = atr * 0.12
+            val minGap = atr * 0.05
 
             // Bullish FVG: c2.low > c0.high
             if (c2.low > c0.high + minGap && c1.close > c1.open) {
@@ -648,7 +831,7 @@ object SmcStructureAnalyzer {
                 )
             }
         }
-        return fvgs.filter { !it.isInvalidated }.takeLast(10)
+        return fvgs.filter { !it.isInvalidated }.takeLast(16)
     }
 
     /**
@@ -714,6 +897,6 @@ object SmcStructureAnalyzer {
                 )
             )
         }
-        return obs.filter { !it.isInvalidated }.distinctBy { it.id }.takeLast(8)
+        return obs.filter { !it.isInvalidated }.distinctBy { it.id }.takeLast(10)
     }
 }

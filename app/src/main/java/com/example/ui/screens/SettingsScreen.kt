@@ -23,6 +23,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableDoubleStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -55,11 +56,19 @@ fun SettingsScreen(
     onSaveTwelveDataKey: (String) -> Unit,
     onSaveStrategyParams: (Double, Double) -> Unit,
     onSaveOverlayToggles: (Boolean, Boolean, Boolean) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onSaveScalpingLimits: (Int, Double) -> Unit = { _, _ -> },
+    onSavePaperTradingSettings: (Int, Int, Int, Double, Double, Boolean) -> Unit = { _, _, _, _, _, _ -> }
 ) {
     var apiKey by remember(settings.twelveDataApiKey) { mutableStateOf(settings.twelveDataApiKey) }
     var minRr by remember(settings.minRiskReward) { mutableDoubleStateOf(settings.minRiskReward) }
     var atrBuffer by remember(settings.atrStopBufferMultiplier) { mutableDoubleStateOf(settings.atrStopBufferMultiplier) }
+    var minScore by remember(settings.minScoreThreshold) { mutableIntStateOf(settings.minScoreThreshold) }
+    var maxSlAtr by remember(settings.maxSlAtrMultiple) { mutableDoubleStateOf(settings.maxSlAtrMultiple) }
+    var tp1Pct by remember(settings.paperTp1AllocationPct) { mutableIntStateOf(settings.paperTp1AllocationPct) }
+    var tp2Pct by remember(settings.paperTp2AllocationPct) { mutableIntStateOf(settings.paperTp2AllocationPct) }
+    val tp3Pct = (100 - tp1Pct - tp2Pct).coerceIn(0, 100)
+    var riskPct by remember(settings.paperRiskPerTradePct) { mutableDoubleStateOf(settings.paperRiskPerTradePct) }
     var keySavedBanner by remember { mutableStateOf(false) }
 
     val utcFmt = remember {
@@ -187,20 +196,34 @@ fun SettingsScreen(
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("Signal Engine Risk Parameters", style = MaterialTheme.typography.titleSmall, color = InstitutionalGold)
+                    Text("Micro-Liquidity Scalping Risk Parameters", style = MaterialTheme.typography.titleSmall, color = InstitutionalGold)
                     Text("Minimum TP1 Risk-to-Reward: 1:${String.format(Locale.US, "%.2f", minRr)}", style = MaterialTheme.typography.bodySmall, color = TextPrimary)
                     Slider(
                         value = minRr.toFloat(),
                         onValueChange = { minRr = it.toDouble() },
                         onValueChangeFinished = { onSaveStrategyParams(minRr, atrBuffer) },
-                        valueRange = 1.0f..3.0f
+                        valueRange = 1.0f..4.0f
                     )
-                    Text("ATR Stop Loss Buffer: ${String.format(Locale.US, "%.2f", atrBuffer)}x ATR", style = MaterialTheme.typography.bodySmall, color = TextPrimary)
+                    Text("ATR Stop Loss Buffer: ${String.format(Locale.US, "%.2f", atrBuffer)}x Execution ATR", style = MaterialTheme.typography.bodySmall, color = TextPrimary)
                     Slider(
                         value = atrBuffer.toFloat(),
                         onValueChange = { atrBuffer = it.toDouble() },
                         onValueChangeFinished = { onSaveStrategyParams(minRr, atrBuffer) },
-                        valueRange = 0.1f..0.75f
+                        valueRange = 0.05f..0.5f
+                    )
+                    Text("Maximum Stop Loss Cap: ${String.format(Locale.US, "%.2f", maxSlAtr)}x ATR(14)", style = MaterialTheme.typography.bodySmall, color = TextPrimary)
+                    Slider(
+                        value = maxSlAtr.toFloat(),
+                        onValueChange = { maxSlAtr = it.toDouble() },
+                        onValueChangeFinished = { onSaveScalpingLimits(minScore, maxSlAtr) },
+                        valueRange = 1.0f..2.5f
+                    )
+                    Text("Minimum Scalp Score (60+ Watch / 70+ Valid / 80+ High): $minScore / 100", style = MaterialTheme.typography.bodySmall, color = TextPrimary)
+                    Slider(
+                        value = minScore.toFloat(),
+                        onValueChange = { minScore = it.toInt() },
+                        onValueChangeFinished = { onSaveScalpingLimits(minScore, maxSlAtr) },
+                        valueRange = 60f..90f
                     )
                 }
             }
@@ -229,6 +252,91 @@ fun SettingsScreen(
                     }
                     ToggleRow("Auto-Save Signal Snapshots to Journal", settings.autoSaveSignalsToJournal) {
                         onSaveOverlayToggles(settings.showVolumeBars, settings.showSignalPositionBox, it)
+                    }
+                }
+            }
+        }
+
+        // Paper Trading & Partial TP Allocation
+        item {
+            Surface(
+                color = CharcoalSurface,
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, BorderHairline),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Automatic Paper Trading & Partial TP Allocation", style = MaterialTheme.typography.titleSmall, color = InstitutionalGold)
+                    Text(
+                        text = "Simulated paper trades open automatically on signal activation. Allocation across TP1/TP2/TP3 sums to 100%.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary
+                    )
+                    Text("TP1 Close: $tp1Pct% • TP2 Close: $tp2Pct% • TP3 Close: $tp3Pct%", style = MaterialTheme.typography.labelMedium, color = TextPrimary)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        androidx.compose.material3.OutlinedButton(
+                            onClick = {
+                                tp1Pct = 50; tp2Pct = 30
+                                onSavePaperTradingSettings(50, 30, 20, settings.paperAccountBalanceUsd, riskPct, settings.moveSlToBeAfterTp1)
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) { Text("50/30/20", style = MaterialTheme.typography.labelSmall, color = TextPrimary) }
+                        androidx.compose.material3.OutlinedButton(
+                            onClick = {
+                                tp1Pct = 40; tp2Pct = 40
+                                onSavePaperTradingSettings(40, 40, 20, settings.paperAccountBalanceUsd, riskPct, settings.moveSlToBeAfterTp1)
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) { Text("40/40/20", style = MaterialTheme.typography.labelSmall, color = TextPrimary) }
+                        androidx.compose.material3.OutlinedButton(
+                            onClick = {
+                                tp1Pct = 100; tp2Pct = 0
+                                onSavePaperTradingSettings(100, 0, 0, settings.paperAccountBalanceUsd, riskPct, settings.moveSlToBeAfterTp1)
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) { Text("100% TP1", style = MaterialTheme.typography.labelSmall, color = TextPrimary) }
+                    }
+                    Text("TP1 Allocation: $tp1Pct%", style = MaterialTheme.typography.bodySmall, color = TextPrimary)
+                    Slider(
+                        value = tp1Pct.toFloat(),
+                        onValueChange = { next ->
+                            val v = next.toInt().coerceIn(0, 100)
+                            tp1Pct = v
+                            if (tp2Pct > 100 - v) tp2Pct = 100 - v
+                        },
+                        onValueChangeFinished = {
+                            val t3 = (100 - tp1Pct - tp2Pct).coerceIn(0, 100)
+                            onSavePaperTradingSettings(tp1Pct, tp2Pct, t3, settings.paperAccountBalanceUsd, riskPct, settings.moveSlToBeAfterTp1)
+                        },
+                        valueRange = 0f..100f
+                    )
+                    Text("TP2 Allocation: $tp2Pct% (TP3 auto-balanced to $tp3Pct%)", style = MaterialTheme.typography.bodySmall, color = TextPrimary)
+                    Slider(
+                        value = tp2Pct.toFloat(),
+                        onValueChange = { next ->
+                            tp2Pct = next.toInt().coerceIn(0, 100 - tp1Pct)
+                        },
+                        onValueChangeFinished = {
+                            val t3 = (100 - tp1Pct - tp2Pct).coerceIn(0, 100)
+                            onSavePaperTradingSettings(tp1Pct, tp2Pct, t3, settings.paperAccountBalanceUsd, riskPct, settings.moveSlToBeAfterTp1)
+                        },
+                        valueRange = 0f..(100 - tp1Pct).coerceAtLeast(0).toFloat()
+                    )
+                    Text(
+                        text = "Risk per Paper Trade: ${String.format(Locale.US, "%.1f", riskPct)}% of $${String.format(Locale.US, "%.0f", settings.paperAccountBalanceUsd)} ($${String.format(Locale.US, "%.0f", settings.paperAccountBalanceUsd * riskPct / 100.0)})",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextPrimary
+                    )
+                    Slider(
+                        value = riskPct.toFloat(),
+                        onValueChange = { riskPct = it.toDouble() },
+                        onValueChangeFinished = {
+                            onSavePaperTradingSettings(tp1Pct, tp2Pct, tp3Pct, settings.paperAccountBalanceUsd, riskPct, settings.moveSlToBeAfterTp1)
+                        },
+                        valueRange = 0.5f..5.0f
+                    )
+                    ToggleRow("Move SL to Breakeven after TP1 Hit", settings.moveSlToBeAfterTp1) { enabled ->
+                        onSavePaperTradingSettings(tp1Pct, tp2Pct, tp3Pct, settings.paperAccountBalanceUsd, riskPct, enabled)
                     }
                 }
             }

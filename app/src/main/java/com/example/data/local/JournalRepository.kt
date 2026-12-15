@@ -1,30 +1,39 @@
 package com.example.data.local
 
 import com.example.domain.engine.JournalAnalyticsCalculator
+import com.example.domain.engine.PaperTradeLifecycleEngine
 import com.example.domain.engine.SignalStateManager
 import com.example.domain.model.Candle
 import com.example.domain.model.ChartDrawing
 import com.example.domain.model.DrawingToolType
 import com.example.domain.model.EntryExecutionType
+import com.example.domain.model.FinalTradeResult
 import com.example.domain.model.JournalEntry
 import com.example.domain.model.MarketBias
+import com.example.domain.model.PaperScreenshotEventType
+import com.example.domain.model.PartialCloseEvent
 import com.example.domain.model.ScoreBreakdown
 import com.example.domain.model.SignalClassification
 import com.example.domain.model.SignalDirection
 import com.example.domain.model.SignalStatus
 import com.example.domain.model.Timeframe
 import com.example.domain.model.TradeOutcome
+import com.example.domain.model.TradeProgressEvent
+import com.example.domain.model.TradeScreenshotRecord
 import com.example.domain.model.TradeSignal
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
-import kotlin.math.abs
 
 class JournalRepository(
     private val journalDao: JournalDao,
     private val drawingDao: ChartDrawingDao
 ) {
+    private val syncMutex = Mutex()
+
     val allJournalEntries: Flow<List<JournalEntry>> = journalDao.observeAllEntries().map { rows ->
         rows.map { it.toDomain() }
     }
@@ -32,24 +41,29 @@ class JournalRepository(
     fun observeDrawings(symbol: String, timeframe: String): Flow<List<ChartDrawing>> =
         drawingDao.observeDrawings(symbol, timeframe).map { list -> list.map { it.toDomain() } }
 
+    suspend fun getOpenPaperTradesOnce(): List<JournalEntry> =
+        journalDao.getAllEntriesOnce()
+            .map { it.toDomain() }
+            .filter { it.isStillOpenPaperTrade }
+
     suspend fun saveSignalSnapshot(signal: TradeSignal, markExecuted: Boolean = false) {
         syncCanonicalSignal(signal, markExecuted)
     }
 
     /**
-     * Synchronizes a canonical TradeSignal lifecycle state into the Trading Journal.
-     * - CONDITIONAL signals are NEVER marked wasExecuted = true until entryActivatedAtMs is confirmed.
-     * - Duplicate or contradictory terminal overrides are blocked.
+     * Synchronizes a canonical TradeSignal lifecycle state into the Trading Journal
+     * as a SINGLE permanent paper trade record (preventing duplicates across reconnects/ticks).
      */
-    suspend fun syncCanonicalSignal(signal: TradeSignal, markExecuted: Boolean = false) {
+    suspend fun syncCanonicalSignal(
+        signal: TradeSignal,
+        markExecuted: Boolean = false,
+        allocationConfig: PaperTradeLifecycleEngine.PaperAllocationConfig = PaperTradeLifecycleEngine.PaperAllocationConfig(),
+        candlesAfterEntry: List<Candle> = emptyList()
+    ): JournalEntry? = syncMutex.withLock {
         val existing = journalDao.findBySignalId(signal.id)?.toDomain()
-        val mappedOutcome = mapSignalStatusToOutcome(signal.status)
-        val isActivated = signal.status.isActivatedTrade && signal.entryActivatedAtMs != null
-
-        // Preserve user-closed manual outcome unless upgrading an open/conditional state
         if (existing != null) {
             if (existing.outcome == TradeOutcome.MANUALLY_CLOSED) {
-                return
+                return@withLock existing
             }
             val existingIsFinalTerminal = existing.outcome == TradeOutcome.TP3_HIT ||
                 existing.outcome == TradeOutcome.SL_HIT ||
@@ -59,82 +73,47 @@ class JournalRepository(
                 existing.outcome == TradeOutcome.INVALIDATED ||
                 existing.outcome == TradeOutcome.EXPIRED
             if (existingIsFinalTerminal) {
-                return
+                return@withLock existing
             }
         }
 
-        val finalExecuted = when {
-            signal.status == SignalStatus.CONDITIONAL -> false
-            signal.status == SignalStatus.INVALIDATED || signal.status == SignalStatus.EXPIRED ->
-                isActivated && (existing?.wasExecuted == true || markExecuted)
-            else -> isActivated || (existing?.wasExecuted == true) || markExecuted
-        }
-
-        val effectiveEntry = if (finalExecuted) {
-            signal.actualEntryPrice ?: existing?.actualEntry ?: signal.entryPrice
+        val normalizedSignal = if (markExecuted && signal.entryActivatedAtMs == null && signal.status == SignalStatus.ACTIVE) {
+            signal.copy(
+                entryActivatedAtMs = signal.createdAtMs,
+                actualEntryPrice = signal.actualEntryPrice ?: signal.entryPrice
+            )
         } else {
-            existing?.actualEntry
+            signal
         }
 
-        val computedR = computeOutcomeR(
-            direction = signal.direction,
-            entryPrice = effectiveEntry ?: signal.entryPrice,
-            stopLoss = signal.stopLoss,
-            plannedRr = signal.riskRewardTp1,
-            outcome = mappedOutcome,
-            exitPrice = signal.outcomePrice,
-            wasExecuted = finalExecuted
+        val synced = PaperTradeLifecycleEngine.synchronizePaperTrade(
+            signal = normalizedSignal,
+            existing = existing,
+            config = allocationConfig,
+            candlesAfterEntry = candlesAfterEntry
         )
+        journalDao.upsertEntry(synced.toEntity())
+        synced
+    }
 
-        val closedAt = if (
-            mappedOutcome != TradeOutcome.CONDITIONAL &&
-            mappedOutcome != TradeOutcome.PENDING
-        ) {
-            signal.outcomeTimestampMs ?: existing?.closedAtMs ?: System.currentTimeMillis()
-        } else null
-
-        val summary = buildString {
-            append("${signal.classification.label} (${signal.executionType.label} • ${signal.executionTimeframe.label}) | ")
-            append("Score ${signal.scoreBreakdown.totalScore}/100 | ")
-            append("15M ${signal.htfBias15m.label}, 5M ${signal.mtfBias5m.label} | ")
-            append("Sweep: ${signal.liquiditySweepLabel} | ")
-            append("Struct: ${signal.marketStructureConfirmation} | ")
-            append("Zone: ${signal.fvgOrObInfo}")
+    /**
+     * Atomically attaches a chart screenshot to an existing paper trade record,
+     * rejecting duplicate screenshots for the same (signalId, eventType).
+     */
+    suspend fun attachScreenshot(signalId: String, record: TradeScreenshotRecord): Boolean = syncMutex.withLock {
+        val existing = journalDao.findBySignalId(signalId)?.toDomain() ?: return@withLock false
+        if (existing.screenshots.any { it.eventType == record.eventType }) {
+            return@withLock false
         }
-
-        val entry = JournalEntry(
-            id = existing?.id ?: "JRN_${signal.id}",
-            signalId = signal.id,
-            symbol = signal.symbol,
-            direction = signal.direction,
-            wasExecuted = finalExecuted,
-            plannedEntry = signal.entryPrice,
-            actualEntry = effectiveEntry,
-            stopLoss = signal.stopLoss,
-            tp1 = signal.tp1,
-            tp2 = signal.tp2,
-            tp3 = signal.tp3,
-            actualExitPrice = signal.outcomePrice ?: existing?.actualExitPrice,
-            outcome = mappedOutcome,
-            riskRewardPlanned = signal.riskRewardTp1,
-            realizedRMultiple = computedR,
-            strategy = signal.setupType,
-            score = signal.scoreBreakdown.totalScore,
-            timeframe = signal.executionTimeframe.code,
-            analysisSnapshotSummary = existing?.analysisSnapshotSummary?.ifBlank { summary } ?: summary,
-            notes = existing?.notes?.ifBlank { signal.validityConditions } ?: signal.validityConditions,
-            createdAtMs = signal.createdAtMs,
-            closedAtMs = closedAt,
-            entryActivatedAtMs = signal.entryActivatedAtMs ?: existing?.entryActivatedAtMs,
-            outcomeTimestampMs = signal.outcomeTimestampMs ?: existing?.outcomeTimestampMs,
-            outcomeVerificationNote = signal.outcomeSourceNote ?: existing?.outcomeVerificationNote
+        val updated = existing.copy(
+            screenshots = (existing.screenshots + record).sortedBy { it.timestampMs }
         )
-        journalDao.upsertEntry(entry.toEntity())
+        journalDao.upsertEntry(updated.toEntity())
+        true
     }
 
     /**
      * Audits existing journal records against verified 1M historical candles strictly after signal creation/activation.
-     * Reclassifies pre-entry SL hits or unverified coarse outcomes without fabricating missing market history.
      */
     suspend fun reconcileMisclassifiedEntries(historicalM1BySymbol: Map<String, List<Candle>>): Int {
         val current = journalDao.getAllEntriesOnce().map { it.toDomain() }
@@ -147,17 +126,22 @@ class JournalRepository(
     }
 
     suspend fun upsertJournalEntry(entry: JournalEntry) {
-        val computedR = computeOutcomeR(
-            direction = entry.direction,
-            entryPrice = entry.actualEntry ?: entry.plannedEntry,
-            stopLoss = entry.stopLoss,
-            plannedRr = entry.riskRewardPlanned,
-            outcome = entry.outcome,
-            exitPrice = entry.actualExitPrice,
-            wasExecuted = entry.wasExecuted
-        )
+        val computedR = if (entry.partialCloses.isNotEmpty()) {
+            entry.partialCloses.sumOf { it.netR }
+        } else {
+            computeOutcomeR(
+                direction = entry.direction,
+                entryPrice = entry.actualEntry ?: entry.plannedEntry,
+                stopLoss = entry.stopLoss,
+                plannedRr = entry.riskRewardPlanned,
+                outcome = entry.outcome,
+                exitPrice = entry.actualExitPrice,
+                wasExecuted = entry.wasExecuted
+            )
+        }
         val finalClosedAt = when (entry.outcome) {
             TradeOutcome.CONDITIONAL, TradeOutcome.PENDING -> null
+            TradeOutcome.TP1_HIT, TradeOutcome.TP2_HIT -> if (entry.remainingQtyPct == 0) (entry.closedAtMs ?: System.currentTimeMillis()) else null
             else -> entry.closedAtMs ?: System.currentTimeMillis()
         }
 
@@ -207,11 +191,43 @@ class JournalRepository(
                 put("entryActivatedAtMs", e.entryActivatedAtMs)
                 put("outcomeTimestampMs", e.outcomeTimestampMs)
                 put("outcomeVerificationNote", e.outcomeVerificationNote)
+                put("tp1Hit", e.tp1Hit)
+                put("tp1HitPrice", e.tp1HitPrice)
+                put("tp1HitAtMs", e.tp1HitAtMs)
+                put("tp2Hit", e.tp2Hit)
+                put("tp2HitPrice", e.tp2HitPrice)
+                put("tp2HitAtMs", e.tp2HitAtMs)
+                put("tp3Hit", e.tp3Hit)
+                put("tp3HitPrice", e.tp3HitPrice)
+                put("tp3HitAtMs", e.tp3HitAtMs)
+                put("slHit", e.slHit)
+                put("slHitPrice", e.slHitPrice)
+                put("slHitAtMs", e.slHitAtMs)
+                put("allocationTp1Pct", e.allocationTp1Pct)
+                put("allocationTp2Pct", e.allocationTp2Pct)
+                put("allocationTp3Pct", e.allocationTp3Pct)
+                put("remainingQtyPct", e.remainingQtyPct)
+                put("grossRMultiple", e.grossRMultiple)
+                put("tradingCostR", e.tradingCostR)
+                put("tradingCostUsd", e.tradingCostUsd)
+                put("accountRiskUsd", e.accountRiskUsd)
+                put("realizedPnlUsd", e.realizedPnlUsd)
+                put("finalResult", e.finalResult.name)
+                put("executionSpread", e.executionSpread)
+                put("executionSlippage", e.executionSlippage)
+                put("atrAtEntry", e.atrAtEntry)
+                put("htfBiasSnapshot", e.htfBiasSnapshot)
+                put("entryReasoning", e.entryReasoning)
+                put("tpSuccessAnalysis", e.tpSuccessAnalysis)
+                put("slFailureAnalysis", e.slFailureAnalysis)
+                put("screenshotsJson", encodeScreenshots(e.screenshots))
+                put("partialClosesJson", encodePartialCloses(e.partialCloses))
+                put("progressEventsJson", encodeProgressEvents(e.progressEvents))
             })
         }
         return JSONObject().apply {
             put("app", "Gold AI Pro")
-            put("version", 2)
+            put("version", 3)
             put("exportedAtMs", System.currentTimeMillis())
             put("entries", arr)
         }.toString(2)
@@ -250,7 +266,39 @@ class JournalRepository(
                         closedAtMs = if (o.isNull("closedAtMs")) null else o.optLong("closedAtMs"),
                         entryActivatedAtMs = if (o.isNull("entryActivatedAtMs")) null else o.optLong("entryActivatedAtMs"),
                         outcomeTimestampMs = if (o.isNull("outcomeTimestampMs")) null else o.optLong("outcomeTimestampMs"),
-                        outcomeVerificationNote = if (o.isNull("outcomeVerificationNote")) null else o.optString("outcomeVerificationNote").ifEmpty { null }
+                        outcomeVerificationNote = if (o.isNull("outcomeVerificationNote")) null else o.optString("outcomeVerificationNote").ifEmpty { null },
+                        tp1Hit = o.optBoolean("tp1Hit", false),
+                        tp1HitPrice = if (o.isNull("tp1HitPrice")) null else o.optDouble("tp1HitPrice").takeIf { !it.isNaN() },
+                        tp1HitAtMs = if (o.isNull("tp1HitAtMs")) null else o.optLong("tp1HitAtMs"),
+                        tp2Hit = o.optBoolean("tp2Hit", false),
+                        tp2HitPrice = if (o.isNull("tp2HitPrice")) null else o.optDouble("tp2HitPrice").takeIf { !it.isNaN() },
+                        tp2HitAtMs = if (o.isNull("tp2HitAtMs")) null else o.optLong("tp2HitAtMs"),
+                        tp3Hit = o.optBoolean("tp3Hit", false),
+                        tp3HitPrice = if (o.isNull("tp3HitPrice")) null else o.optDouble("tp3HitPrice").takeIf { !it.isNaN() },
+                        tp3HitAtMs = if (o.isNull("tp3HitAtMs")) null else o.optLong("tp3HitAtMs"),
+                        slHit = o.optBoolean("slHit", false),
+                        slHitPrice = if (o.isNull("slHitPrice")) null else o.optDouble("slHitPrice").takeIf { !it.isNaN() },
+                        slHitAtMs = if (o.isNull("slHitAtMs")) null else o.optLong("slHitAtMs"),
+                        allocationTp1Pct = o.optInt("allocationTp1Pct", 50),
+                        allocationTp2Pct = o.optInt("allocationTp2Pct", 30),
+                        allocationTp3Pct = o.optInt("allocationTp3Pct", 20),
+                        remainingQtyPct = o.optInt("remainingQtyPct", 0),
+                        grossRMultiple = o.optDouble("grossRMultiple", o.getDouble("realizedRMultiple")),
+                        tradingCostR = o.optDouble("tradingCostR", 0.0),
+                        tradingCostUsd = o.optDouble("tradingCostUsd", 0.0),
+                        accountRiskUsd = o.optDouble("accountRiskUsd", 100.0),
+                        realizedPnlUsd = o.optDouble("realizedPnlUsd", o.getDouble("realizedRMultiple") * 100.0),
+                        finalResult = o.optString("finalResult", "OPEN"),
+                        executionSpread = o.optDouble("executionSpread", 0.0),
+                        executionSlippage = o.optDouble("executionSlippage", 0.0),
+                        atrAtEntry = o.optDouble("atrAtEntry", 0.0),
+                        htfBiasSnapshot = o.optString("htfBiasSnapshot", ""),
+                        entryReasoning = o.optString("entryReasoning", ""),
+                        tpSuccessAnalysis = o.optString("tpSuccessAnalysis", ""),
+                        slFailureAnalysis = o.optString("slFailureAnalysis", ""),
+                        screenshotsJson = o.optString("screenshotsJson", "[]"),
+                        partialClosesJson = o.optString("partialClosesJson", "[]"),
+                        progressEventsJson = o.optString("progressEventsJson", "[]")
                     )
                 )
             }
@@ -261,33 +309,80 @@ class JournalRepository(
         }
     }
 
-    private fun JournalEntryEntity.toDomain() = JournalEntry(
-        id = id,
-        signalId = signalId,
-        symbol = symbol,
-        direction = SignalDirection.entries.firstOrNull { it.name == direction } ?: SignalDirection.BUY,
-        wasExecuted = wasExecuted,
-        plannedEntry = plannedEntry,
-        actualEntry = actualEntry,
-        stopLoss = stopLoss,
-        tp1 = tp1,
-        tp2 = tp2,
-        tp3 = tp3,
-        actualExitPrice = actualExitPrice,
-        outcome = TradeOutcome.entries.firstOrNull { it.name == outcome } ?: TradeOutcome.PENDING,
-        riskRewardPlanned = riskRewardPlanned,
-        realizedRMultiple = realizedRMultiple,
-        strategy = strategy,
-        score = score,
-        timeframe = timeframe,
-        analysisSnapshotSummary = analysisSnapshotSummary,
-        notes = notes,
-        createdAtMs = createdAtMs,
-        closedAtMs = closedAtMs,
-        entryActivatedAtMs = entryActivatedAtMs,
-        outcomeTimestampMs = outcomeTimestampMs,
-        outcomeVerificationNote = outcomeVerificationNote
-    )
+    private fun JournalEntryEntity.toDomain(): JournalEntry {
+        val parsedOutcome = TradeOutcome.entries.firstOrNull { it.name == outcome } ?: TradeOutcome.PENDING
+        val parsedResult = FinalTradeResult.entries.firstOrNull { it.name == finalResult } ?: when (parsedOutcome) {
+            TradeOutcome.PENDING, TradeOutcome.CONDITIONAL -> FinalTradeResult.OPEN
+            TradeOutcome.TP1_HIT, TradeOutcome.TP2_HIT -> if (remainingQtyPct > 0) FinalTradeResult.PARTIAL else FinalTradeResult.WIN
+            TradeOutcome.TP3_HIT -> FinalTradeResult.WIN
+            TradeOutcome.SL_HIT -> FinalTradeResult.LOSS
+            TradeOutcome.BREAKEVEN -> FinalTradeResult.BREAKEVEN
+            TradeOutcome.AMBIGUOUS -> FinalTradeResult.AMBIGUOUS
+            TradeOutcome.UNVERIFIED -> FinalTradeResult.UNVERIFIED
+            TradeOutcome.INVALIDATED -> FinalTradeResult.INVALIDATED
+            TradeOutcome.EXPIRED -> FinalTradeResult.EXPIRED
+            TradeOutcome.MANUALLY_CLOSED -> if (realizedRMultiple >= 0.05) FinalTradeResult.WIN else FinalTradeResult.LOSS
+        }
+        return JournalEntry(
+            id = id,
+            signalId = signalId,
+            symbol = symbol,
+            direction = SignalDirection.entries.firstOrNull { it.name == direction } ?: SignalDirection.BUY,
+            wasExecuted = wasExecuted,
+            plannedEntry = plannedEntry,
+            actualEntry = actualEntry,
+            stopLoss = stopLoss,
+            tp1 = tp1,
+            tp2 = tp2,
+            tp3 = tp3,
+            actualExitPrice = actualExitPrice,
+            outcome = parsedOutcome,
+            riskRewardPlanned = riskRewardPlanned,
+            realizedRMultiple = realizedRMultiple,
+            strategy = strategy,
+            score = score,
+            timeframe = timeframe,
+            analysisSnapshotSummary = analysisSnapshotSummary,
+            notes = notes,
+            createdAtMs = createdAtMs,
+            closedAtMs = closedAtMs,
+            entryActivatedAtMs = entryActivatedAtMs,
+            outcomeTimestampMs = outcomeTimestampMs,
+            outcomeVerificationNote = outcomeVerificationNote,
+            tp1Hit = tp1Hit,
+            tp1HitPrice = tp1HitPrice,
+            tp1HitAtMs = tp1HitAtMs,
+            tp2Hit = tp2Hit,
+            tp2HitPrice = tp2HitPrice,
+            tp2HitAtMs = tp2HitAtMs,
+            tp3Hit = tp3Hit,
+            tp3HitPrice = tp3HitPrice,
+            tp3HitAtMs = tp3HitAtMs,
+            slHit = slHit,
+            slHitPrice = slHitPrice,
+            slHitAtMs = slHitAtMs,
+            allocationTp1Pct = allocationTp1Pct,
+            allocationTp2Pct = allocationTp2Pct,
+            allocationTp3Pct = allocationTp3Pct,
+            remainingQtyPct = remainingQtyPct,
+            grossRMultiple = grossRMultiple,
+            tradingCostR = tradingCostR,
+            tradingCostUsd = tradingCostUsd,
+            accountRiskUsd = accountRiskUsd,
+            realizedPnlUsd = realizedPnlUsd,
+            finalResult = parsedResult,
+            executionSpread = executionSpread,
+            executionSlippage = executionSlippage,
+            atrAtEntry = atrAtEntry,
+            htfBiasSnapshot = htfBiasSnapshot,
+            entryReasoning = entryReasoning,
+            tpSuccessAnalysis = tpSuccessAnalysis,
+            slFailureAnalysis = slFailureAnalysis,
+            screenshots = decodeScreenshots(screenshotsJson),
+            partialCloses = decodePartialCloses(partialClosesJson),
+            progressEvents = decodeProgressEvents(progressEventsJson)
+        )
+    }
 
     private fun JournalEntry.toEntity() = JournalEntryEntity(
         id = id,
@@ -314,7 +409,39 @@ class JournalRepository(
         closedAtMs = closedAtMs,
         entryActivatedAtMs = entryActivatedAtMs,
         outcomeTimestampMs = outcomeTimestampMs,
-        outcomeVerificationNote = outcomeVerificationNote
+        outcomeVerificationNote = outcomeVerificationNote,
+        tp1Hit = tp1Hit,
+        tp1HitPrice = tp1HitPrice,
+        tp1HitAtMs = tp1HitAtMs,
+        tp2Hit = tp2Hit,
+        tp2HitPrice = tp2HitPrice,
+        tp2HitAtMs = tp2HitAtMs,
+        tp3Hit = tp3Hit,
+        tp3HitPrice = tp3HitPrice,
+        tp3HitAtMs = tp3HitAtMs,
+        slHit = slHit,
+        slHitPrice = slHitPrice,
+        slHitAtMs = slHitAtMs,
+        allocationTp1Pct = allocationTp1Pct,
+        allocationTp2Pct = allocationTp2Pct,
+        allocationTp3Pct = allocationTp3Pct,
+        remainingQtyPct = remainingQtyPct,
+        grossRMultiple = grossRMultiple,
+        tradingCostR = tradingCostR,
+        tradingCostUsd = tradingCostUsd,
+        accountRiskUsd = accountRiskUsd,
+        realizedPnlUsd = realizedPnlUsd,
+        finalResult = finalResult.name,
+        executionSpread = executionSpread,
+        executionSlippage = executionSlippage,
+        atrAtEntry = atrAtEntry,
+        htfBiasSnapshot = htfBiasSnapshot,
+        entryReasoning = entryReasoning,
+        tpSuccessAnalysis = tpSuccessAnalysis,
+        slFailureAnalysis = slFailureAnalysis,
+        screenshotsJson = encodeScreenshots(screenshots),
+        partialClosesJson = encodePartialCloses(partialCloses),
+        progressEventsJson = encodeProgressEvents(progressEvents)
     )
 
     private fun ChartDrawingEntity.toDomain() = ChartDrawing(
@@ -348,18 +475,128 @@ class JournalRepository(
     )
 
     companion object {
-        fun mapSignalStatusToOutcome(status: SignalStatus): TradeOutcome = when (status) {
-            SignalStatus.CONDITIONAL -> TradeOutcome.CONDITIONAL
-            SignalStatus.ACTIVE -> TradeOutcome.PENDING
-            SignalStatus.TP1_HIT -> TradeOutcome.TP1_HIT
-            SignalStatus.TP2_HIT -> TradeOutcome.TP2_HIT
-            SignalStatus.TP3_HIT -> TradeOutcome.TP3_HIT
-            SignalStatus.STOP_LOSS_HIT -> TradeOutcome.SL_HIT
-            SignalStatus.BREAKEVEN -> TradeOutcome.BREAKEVEN
-            SignalStatus.AMBIGUOUS -> TradeOutcome.AMBIGUOUS
-            SignalStatus.UNVERIFIED -> TradeOutcome.UNVERIFIED
-            SignalStatus.INVALIDATED -> TradeOutcome.INVALIDATED
-            SignalStatus.EXPIRED -> TradeOutcome.EXPIRED
+        fun mapSignalStatusToOutcome(status: SignalStatus): TradeOutcome =
+            PaperTradeLifecycleEngine.mapSignalStatusToOutcome(status)
+
+        private fun encodeScreenshots(list: List<TradeScreenshotRecord>): String {
+            val arr = JSONArray()
+            for (item in list) {
+                arr.put(
+                    JSONObject().apply {
+                        put("eventType", item.eventType.name)
+                        put("filePath", item.filePath)
+                        put("timestampMs", item.timestampMs)
+                        put("price", item.price)
+                        put("caption", item.caption)
+                    }
+                )
+            }
+            return arr.toString()
+        }
+
+        private fun decodeScreenshots(raw: String): List<TradeScreenshotRecord> {
+            if (raw.isBlank() || raw == "[]") return emptyList()
+            return try {
+                val arr = JSONArray(raw)
+                buildList {
+                    for (i in 0 until arr.length()) {
+                        val o = arr.getJSONObject(i)
+                        val evt = PaperScreenshotEventType.entries.firstOrNull { it.name == o.optString("eventType") }
+                            ?: PaperScreenshotEventType.ENTRY
+                        add(
+                            TradeScreenshotRecord(
+                                eventType = evt,
+                                filePath = o.optString("filePath"),
+                                timestampMs = o.optLong("timestampMs"),
+                                price = o.optDouble("price"),
+                                caption = o.optString("caption")
+                            )
+                        )
+                    }
+                }
+            } catch (_: Exception) {
+                emptyList()
+            }
+        }
+
+        private fun encodePartialCloses(list: List<PartialCloseEvent>): String {
+            val arr = JSONArray()
+            for (item in list) {
+                arr.put(
+                    JSONObject().apply {
+                        put("legLabel", item.legLabel)
+                        put("closePercent", item.closePercent)
+                        put("hitPrice", item.hitPrice)
+                        put("timestampMs", item.timestampMs)
+                        put("grossR", item.grossR)
+                        put("netR", item.netR)
+                        put("pnlUsd", item.pnlUsd)
+                    }
+                )
+            }
+            return arr.toString()
+        }
+
+        private fun decodePartialCloses(raw: String): List<PartialCloseEvent> {
+            if (raw.isBlank() || raw == "[]") return emptyList()
+            return try {
+                val arr = JSONArray(raw)
+                buildList {
+                    for (i in 0 until arr.length()) {
+                        val o = arr.getJSONObject(i)
+                        add(
+                            PartialCloseEvent(
+                                legLabel = o.optString("legLabel"),
+                                closePercent = o.optInt("closePercent"),
+                                hitPrice = o.optDouble("hitPrice"),
+                                timestampMs = o.optLong("timestampMs"),
+                                grossR = o.optDouble("grossR"),
+                                netR = o.optDouble("netR"),
+                                pnlUsd = o.optDouble("pnlUsd")
+                            )
+                        )
+                    }
+                }
+            } catch (_: Exception) {
+                emptyList()
+            }
+        }
+
+        private fun encodeProgressEvents(list: List<TradeProgressEvent>): String {
+            val arr = JSONArray()
+            for (item in list) {
+                arr.put(
+                    JSONObject().apply {
+                        put("label", item.label)
+                        put("timestampMs", item.timestampMs)
+                        put("price", item.price)
+                        put("detail", item.detail)
+                    }
+                )
+            }
+            return arr.toString()
+        }
+
+        private fun decodeProgressEvents(raw: String): List<TradeProgressEvent> {
+            if (raw.isBlank() || raw == "[]") return emptyList()
+            return try {
+                val arr = JSONArray(raw)
+                buildList {
+                    for (i in 0 until arr.length()) {
+                        val o = arr.getJSONObject(i)
+                        add(
+                            TradeProgressEvent(
+                                label = o.optString("label"),
+                                timestampMs = o.optLong("timestampMs"),
+                                price = o.optDouble("price"),
+                                detail = o.optString("detail")
+                            )
+                        )
+                    }
+                }
+            } catch (_: Exception) {
+                emptyList()
+            }
         }
 
         private fun computeOutcomeR(
@@ -440,7 +677,6 @@ class JournalRepository(
                         .sortedBy { it.openTimeMs }
 
                     if (m1Bars.isEmpty()) {
-                        // Insufficient post-creation 1M data -> never fabricate; flag UNVERIFIED
                         return@map entry.copy(
                             outcome = TradeOutcome.UNVERIFIED,
                             realizedRMultiple = 0.0,
@@ -448,7 +684,6 @@ class JournalRepository(
                         )
                     }
 
-                    // Re-verify using strictly post-creation 1M bars via SignalStateManager
                     val replaySignal = TradeSignal(
                         id = entry.signalId ?: entry.id,
                         setupSignature = "RECON_${entry.id}",

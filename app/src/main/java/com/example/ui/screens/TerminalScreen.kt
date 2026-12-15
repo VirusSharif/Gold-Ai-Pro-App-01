@@ -64,6 +64,7 @@ import com.example.domain.model.DrawingToolType
 import com.example.domain.model.FeedFreshness
 import com.example.domain.model.MarketSymbol
 import com.example.domain.model.PositionBoxPresentation
+import com.example.domain.model.ProactiveSetupState
 import com.example.domain.model.SignalClassification
 import com.example.domain.model.SignalDirection
 import com.example.domain.model.SignalStatus
@@ -80,6 +81,7 @@ import com.example.ui.theme.BorderHairline
 import com.example.ui.theme.BullishGreen
 import com.example.ui.theme.BullishGreenDim
 import com.example.ui.theme.CharcoalSurface
+import com.example.ui.theme.CyanAccent
 import com.example.ui.theme.ElevatedSurface
 import com.example.ui.theme.InstitutionalGold
 import com.example.ui.theme.InstitutionalGoldDim
@@ -452,8 +454,11 @@ fun TerminalScreen(
 
         // 6. Slim 1-Line Bottom Signal Strip (tap to open full AI Signal Analysis)
         if (!uiState.isFullScreenChart) {
-            val activeSig = uiState.signalResult?.activeSignal
-            val developing = uiState.signalResult?.developingSetup
+            val sigRes = uiState.signalResult
+            val activeSig = sigRes?.activeSignal
+            val bullScen = sigRes?.bullishScenario
+            val bearScen = sigRes?.bearishScenario
+            val developing = sigRes?.developingSetup
             Surface(
                 onClick = onOpenSignalAnalysis,
                 color = CharcoalSurface,
@@ -488,7 +493,7 @@ fun TerminalScreen(
                             shape = RoundedCornerShape(4.dp)
                         ) {
                             Text(
-                                text = "${activeSig.direction.label} • ${activeSig.status.label}",
+                                text = "[${activeSig.setupModel.code}] ${activeSig.direction.label} • ${activeSig.status.label}",
                                 style = MaterialTheme.typography.labelSmall,
                                 fontWeight = FontWeight.Bold,
                                 color = badgeCol,
@@ -498,7 +503,7 @@ fun TerminalScreen(
                         Spacer(Modifier.width(8.dp))
                         val dec = uiState.selectedSymbol.priceDecimals
                         Text(
-                            text = "${activeSig.executionTimeframe.label} E:${formatPrice(activeSig.entryPrice, dec)} SL:${formatPrice(activeSig.stopLoss, dec)} TP1:${formatPrice(activeSig.tp1, dec)}",
+                            text = "${activeSig.executionTimeframe.label} E:${formatPrice(activeSig.entryPrice, dec)} SL:${formatPrice(activeSig.stopLoss, dec)} TP1:${formatPrice(activeSig.tp1, dec)} (${String.format(Locale.US, "%.1f", activeSig.riskRewardTp1)}R)",
                             style = MaterialTheme.typography.labelMedium,
                             color = TextPrimary,
                             maxLines = 1,
@@ -512,13 +517,62 @@ fun TerminalScreen(
                             fontWeight = FontWeight.Bold,
                             color = InstitutionalGold
                         )
+                    } else if (bullScen != null || bearScen != null) {
+                        val bullActive = bullScen?.state == ProactiveSetupState.WAITING_FOR_TRIGGER || bullScen?.state == ProactiveSetupState.SETUP_PREPARED
+                        val bearActive = bearScen?.state == ProactiveSetupState.WAITING_FOR_TRIGGER || bearScen?.state == ProactiveSetupState.SETUP_PREPARED
+                        val waitingTrigger = bullScen?.state == ProactiveSetupState.WAITING_FOR_TRIGGER || bearScen?.state == ProactiveSetupState.WAITING_FOR_TRIGGER
+
+                        val (stripLabel, stripCol, stripBg) = when {
+                            waitingTrigger -> Triple("WAIT TRIGGER", CyanAccent, ElevatedSurface)
+                            bullActive && bearActive -> Triple("DUAL WATCH", InstitutionalGold, InstitutionalGoldDim)
+                            bullActive -> Triple("BULL PREPARED", BullishGreen, BullishGreenDim)
+                            bearActive -> Triple("BEAR PREPARED", BearishRed, BearishRedDim)
+                            sigRes.scannerState == ProactiveSetupState.INVALIDATED -> Triple("INVALIDATED", AmberWarning, ElevatedSurface)
+                            else -> Triple("SCANNING", TextSecondary, ElevatedSurface)
+                        }
+                        val leadScenario = listOfNotNull(bullScen, bearScen)
+                            .sortedByDescending {
+                                (if (it.state == ProactiveSetupState.WAITING_FOR_TRIGGER) 200 else if (it.state == ProactiveSetupState.SETUP_PREPARED) 100 else 0) +
+                                    it.preparationScore
+                            }
+                            .first()
+
+                        Surface(
+                            color = stripBg,
+                            shape = RoundedCornerShape(4.dp)
+                        ) {
+                            Text(
+                                text = stripLabel,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = stripCol,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
+                            )
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        val bullPrep = bullScen?.preparationScore ?: 0
+                        val bearPrep = bearScen?.preparationScore ?: 0
+                        Text(
+                            text = "${leadScenario.direction.label} ${leadScenario.targetLiquidityLabel} • Bull $bullPrep / Bear $bearPrep",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = TextPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = "Details",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = InstitutionalGold
+                        )
                     } else if (developing != null) {
                         Surface(
                             color = InstitutionalGoldDim,
                             shape = RoundedCornerShape(4.dp)
                         ) {
                             Text(
-                                text = "WAIT",
+                                text = developing.scannerState,
                                 style = MaterialTheme.typography.labelSmall,
                                 fontWeight = FontWeight.Bold,
                                 color = InstitutionalGold,
@@ -543,7 +597,7 @@ fun TerminalScreen(
                         Icon(Icons.Default.Layers, contentDescription = null, tint = TextSecondary, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
                         Text(
-                            text = "Tap ANALYZE to run Multi-Timeframe SMC Liquidity Scan",
+                            text = "Proactive 1M Liquidity Scanner initializing...",
                             style = MaterialTheme.typography.bodySmall,
                             color = TextSecondary,
                             modifier = Modifier.weight(1f)

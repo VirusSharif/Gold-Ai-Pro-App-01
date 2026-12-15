@@ -232,62 +232,76 @@ class SmcSignalEngineTest {
     }
 
     @Test
-    fun `multi-timeframe engine generates confirmed buy signal with structural sl and liquidity tps`() {
-        // Build 35 1M candles forming:
-        // 1) Uptrend with prior high liquidity pools above (2622, 2628, 2635)
-        // 2) Pullback forming SSL at 2600
-        // 3) Sweep below 2600 to 2596 with rejection close at 2603
-        // 4) Bullish displacement + FVG + MSS above 2610
+    fun `multi-timeframe engine generates confirmed buy signal with strict 1m sl and nearby liquidity tps`() {
+        // Build 38 realistic 1M XAUUSD candles (1M ATR ~1.6):
+        // 1) Uptrend seeding nearby BSL pools (2604.2, 2605.6, 2607.2)
+        // 2) Pullback forming SSL at 2600.0
+        // 3) 1M sweep below 2600.0 to 2598.9 with strong bullish wick rejection closing at 2600.6
+        // 4) Bullish displacement + FVG + MSS above 2601.8 -> pullback entry ~2601.1
         val baseSeries = mutableListOf<List<Double>>()
-        // Initial rally up to 2635 and pullback to 2600 to seed opposing BSL pools above
-        val seed = listOf(
-            listOf(2605.0, 2612.0, 2604.0, 2611.0),
-            listOf(2611.0, 2622.0, 2610.0, 2621.0),
-            listOf(2621.0, 2642.0, 2620.0, 2638.0), // BSL ~2642
-            listOf(2638.0, 2639.0, 2625.0, 2626.0),
-            listOf(2626.0, 2628.0, 2618.0, 2620.0),
-            listOf(2620.0, 2622.0, 2614.0, 2615.0),
-            listOf(2615.0, 2631.0, 2614.0, 2626.0), // BSL ~2631
-            listOf(2626.0, 2627.0, 2616.0, 2617.0),
-            listOf(2617.0, 2618.0, 2610.0, 2611.0),
-            listOf(2611.0, 2622.0, 2610.0, 2620.0), // BSL ~2622
-            listOf(2620.0, 2621.0, 2611.0, 2612.0),
-            listOf(2612.0, 2613.0, 2605.0, 2606.0),
-            listOf(2606.0, 2607.0, 2600.0, 2602.0), // SSL = 2600
-            listOf(2602.0, 2607.0, 2601.0, 2606.0),
-            listOf(2606.0, 2610.0, 2605.0, 2609.0),
-            listOf(2609.0, 2610.5, 2606.0, 2607.0), // LH ~2610.5
-            listOf(2607.0, 2608.0, 2603.0, 2604.0),
-            listOf(2604.0, 2605.0, 2601.5, 2602.0),
-            listOf(2602.0, 2603.0, 2601.0, 2601.5),
-            // Sweep below 2600 to 2595.5, close back above at 2603.5
-            listOf(2601.5, 2604.0, 2595.5, 2603.5),
-            // Strong bullish displacement + Bullish FVG + MSS above 2610.5
-            listOf(2603.5, 2611.5, 2603.0, 2611.2),
-            listOf(2611.2, 2614.5, 2609.0, 2613.8),
-            // Pullback mitigation into FVG / OB zone with bullish close
-            listOf(2608.0, 2611.5, 2607.5, 2610.8)
-        )
-        // Pad earlier warm-up bars so EMA/ATR/swings have plenty of closed candles
+        // Form Equal Low 1 at 2600.0, rally to BSLs (2607.2, 2605.8, 2604.6), pull back to Equal Low 2 at 2600.0,
+        // sweep to 2599.0 with bullish wick rejection, break 2602.4 (MSS), and pull back into 1M FVG at 2601.2.
         for (k in 0 until 15) {
-            val p = 2598.0 + (k % 3) * 1.5
-            baseSeries.add(listOf(p, p + 2.0, p - 1.5, p + 0.8))
+            val base = 2595.0 + k * 0.40
+            baseSeries.add(listOf(base, base + 1.0, base - 0.4, base + 0.5))
         }
+        val seed = listOf(
+            listOf(2601.0, 2602.2, 2600.4, 2601.8),
+            listOf(2601.8, 2602.0, 2600.0, 2601.4), // First Equal Low (EQL1) = 2600.0
+            listOf(2601.4, 2603.5, 2601.2, 2603.0),
+            listOf(2603.0, 2607.2, 2602.8, 2606.4), // Nearby BSL3 ~2607.2
+            listOf(2606.4, 2606.6, 2603.8, 2604.2),
+            listOf(2604.2, 2605.8, 2603.5, 2605.1), // Nearby BSL2 ~2605.8
+            listOf(2605.1, 2605.3, 2602.2, 2602.6),
+            listOf(2602.6, 2603.6, 2602.0, 2603.2),
+            listOf(2603.2, 2603.5, 2601.8, 2602.5),
+            listOf(2602.5, 2605.0, 2602.2, 2604.2), // True 2-bar BSL1 ~2605.0 (~1.35R from 2601.4)
+            listOf(2604.2, 2604.4, 2601.4, 2601.8),
+            listOf(2601.8, 2602.1, 2600.0, 2600.5), // Second Equal Low (EQL2) = 2600.0
+            listOf(2600.5, 2601.6, 2600.2, 2601.3),
+            listOf(2601.3, 2602.4, 2601.1, 2602.0), // True 2-bar Swing High (LH) = 2602.4
+            listOf(2602.0, 2601.9, 2600.6, 2600.9),
+            listOf(2600.9, 2601.2, 2600.2, 2600.4),
+            // 1M EQL/SSL sweep candle: sweeps 2600.0 down to 2599.0 (wick rejection), closes 2600.7
+            listOf(2600.4, 2600.9, 2599.0, 2600.7),
+            // Strong bullish displacement (>=1.5x ATR body) + FVG + MSS closing cleanly above 2602.4
+            listOf(2600.7, 2603.6, 2600.6, 2603.4),
+            listOf(2603.4, 2603.9, 2602.6, 2603.5),
+            // Pullback mitigation into 1M FVG/OB with bullish close (~2601.4)
+            listOf(2601.0, 2601.7, 2600.9, 2601.4)
+        )
         baseSeries.addAll(seed)
 
-        fun buildAligned(tfMs: Long): List<Candle> {
+        fun buildBullishHtf(tfMs: Long, count: Int = 40): List<Candle> {
             val endBase = 1_700_050_000_000L
-            val startBase = endBase - baseSeries.size * tfMs
-            return baseSeries.mapIndexed { i, v ->
+            val startBase = endBase - count * tfMs
+            return (0 until count).map { i ->
                 val openT = startBase + i * tfMs
-                Candle(openT, openT + tfMs - 1L, v[0], v[1], v[2], v[3], 300.0, true)
+                val cycle = i / 8
+                val pos = i % 8
+                val base = 2576.0 + cycle * 4.0
+                val wave = when (pos) {
+                    0 -> base + 0.0
+                    1 -> base + 1.5
+                    2 -> base + 3.0
+                    3 -> base + 4.8 // 3-bar Swing High
+                    4 -> base + 3.2
+                    5 -> base + 2.0
+                    6 -> base + 1.2 // 3-bar Swing Low (HL)
+                    else -> base + 2.8
+                }
+                Candle(openT, openT + tfMs - 1L, wave - 0.5, wave + 1.1, wave - 1.1, wave + 0.7, 500.0, true)
             }
         }
 
-        val m1Candles = buildAligned(60_000L)
-        val m3Candles = buildAligned(180_000L)
-        val m5Candles = buildAligned(300_000L)
-        val m15Candles = buildAligned(900_000L)
+        val endBase = 1_700_050_000_000L
+        val m1Candles = baseSeries.mapIndexed { i, v ->
+            val openT = endBase - (baseSeries.size - i) * 60_000L
+            Candle(openT, openT + 59_999L, v[0], v[1], v[2], v[3], 300.0, true)
+        }
+        val m3Candles = buildBullishHtf(180_000L)
+        val m5Candles = buildBullishHtf(300_000L)
+        val m15Candles = buildBullishHtf(900_000L)
 
         val engine = MultiTimeframeSignalEngine(minRiskRewardTp1 = 1.1)
         val result = engine.evaluate(
@@ -298,18 +312,220 @@ class SmcSignalEngineTest {
             m1Candles = m1Candles
         )
         val sig = result.activeSignal
-        assertNotNull("Expected qualified BUY signal (${result.developingSetup?.reasonNoConfirmedSignal})", sig)
+        assertNotNull(
+            "Expected qualified BUY signal (${result.developingSetup?.reasonNoConfirmedSignal}; score=${result.developingSetup?.scoreBreakdown}; m15=${result.m15Analysis?.bias}, m5=${result.m5Analysis?.bias}, m3=${result.m3Analysis?.bias}, m1=${result.m1Analysis?.bias})",
+            sig
+        )
         assertEquals(SignalDirection.BUY, sig!!.direction)
+        assertEquals(Timeframe.M1, sig.executionTimeframe)
         assertTrue(sig.stopLoss < sig.entryPrice)
+        assertTrue("SL must stay within strict 0.5-2.0x ATR(14), got ${sig.slAtrMultiple}", sig.slAtrMultiple in 0.5..2.0)
         assertTrue(sig.tp1 > sig.entryPrice)
         assertTrue(sig.tp2 >= sig.tp1)
         assertTrue(sig.tp3 >= sig.tp2)
         assertTrue(sig.riskRewardTp1 >= 1.1)
-        assertTrue(sig.scoreBreakdown.totalScore >= 52)
-        // Verify internal EMA/RSI and SMC zones are still calculated even when not drawn on chart
+        assertTrue("Expected score >= 80, got ${sig.scoreBreakdown.totalScore}", sig.scoreBreakdown.totalScore >= 80)
+        assertTrue(sig.expectedHoldMaxMinutes in 2..25)
         assertNotNull(result.m1Analysis?.technicals?.ema9)
         assertNotNull(result.m1Analysis?.technicals?.rsi14)
         assertTrue((result.m1Analysis?.liquidityLevels?.size ?: 0) > 0)
+    }
+
+    @Test
+    fun `btcusdt engine rejects oversized sl exceeding 2x atr or instrument percentage cap`() {
+        // Reproduces the oversized BTCUSDT SELL bug scenario:
+        // 1M ATR is ~$40 (~0.085%), while a deep spike/sweep pushes structural SL > $500 (> 1.0% / > 10x ATR).
+        // Strict engine MUST reject instead of shipping a $526 SL on a 1M scalp.
+        val m1 = mutableListOf<Candle>()
+        val basePrice = 46900.0
+        for (i in 0 until 45) {
+            val p = basePrice + ((i % 4) - 1.5) * 15.0
+            m1.add(buildCandle(i, p, p + 20.0, p - 20.0, p + 5.0, vol = 150.0))
+        }
+        // Swing high (BSL) at 46950
+        m1.add(buildCandle(45, 46910.0, 46950.0, 46900.0, 46940.0, vol = 220.0))
+        m1.add(buildCandle(46, 46940.0, 46945.0, 46880.0, 46890.0, vol = 220.0))
+        m1.add(buildCandle(47, 46890.0, 46910.0, 46870.0, 46885.0, vol = 200.0))
+        // Oversized sweep candle spiking +520 pts to 47418.44 then crashing to 46891.88
+        m1.add(buildCandle(48, 46885.0, 47418.44, 46880.0, 46891.88, vol = 900.0))
+        // Bearish break below 46870
+        m1.add(buildCandle(49, 46891.88, 46900.0, 46830.0, 46840.0, vol = 400.0))
+
+        val engine = MultiTimeframeSignalEngine()
+        val result = engine.evaluate(
+            symbol = "BTCUSDT",
+            m15Candles = CandleUtils.aggregateCandles(m1, Timeframe.M15),
+            m5Candles = CandleUtils.aggregateCandles(m1, Timeframe.M5),
+            m3Candles = CandleUtils.aggregateCandles(m1, Timeframe.M3),
+            m1Candles = m1
+        )
+        assertNull("Oversized BTCUSDT 526-pt SL must be rejected on 1M scalp", result.activeSignal)
+        assertNotNull(result.developingSetup)
+    }
+
+    @Test
+    fun `score below 80 rejects setup even when structure and sweep exist`() {
+        val baseSeries = mutableListOf<List<Double>>()
+        for (k in 0 until 15) {
+            val base = 2595.0 + k * 0.40
+            baseSeries.add(listOf(base, base + 1.0, base - 0.4, base + 0.5))
+        }
+        val seed = listOf(
+            listOf(2601.0, 2602.2, 2600.4, 2601.8),
+            listOf(2601.8, 2602.0, 2600.0, 2601.4),
+            listOf(2601.4, 2603.5, 2601.2, 2603.0),
+            listOf(2603.0, 2607.2, 2602.8, 2606.4),
+            listOf(2606.4, 2606.6, 2603.8, 2604.2),
+            listOf(2604.2, 2605.8, 2603.5, 2605.1),
+            listOf(2605.1, 2605.3, 2602.2, 2602.6),
+            listOf(2602.6, 2603.6, 2602.0, 2603.2),
+            listOf(2603.2, 2603.5, 2601.8, 2602.5),
+            listOf(2602.5, 2605.0, 2602.2, 2604.2),
+            listOf(2604.2, 2604.4, 2601.4, 2601.8),
+            listOf(2601.8, 2602.1, 2600.0, 2600.5),
+            listOf(2600.5, 2601.6, 2600.2, 2601.3),
+            listOf(2601.3, 2602.4, 2601.1, 2602.0),
+            listOf(2602.0, 2601.9, 2600.6, 2600.9),
+            listOf(2600.9, 2601.2, 2600.2, 2600.4),
+            listOf(2600.4, 2600.9, 2599.0, 2600.7),
+            listOf(2600.7, 2603.6, 2600.6, 2603.4),
+            listOf(2603.4, 2603.9, 2602.6, 2603.5),
+            listOf(2601.0, 2601.7, 2600.9, 2601.4)
+        )
+        baseSeries.addAll(seed)
+        val endBase = 1_700_050_000_000L
+        fun buildBullishHtf(tfMs: Long, count: Int = 40): List<Candle> {
+            val startBase = endBase - count * tfMs
+            return (0 until count).map { i ->
+                val openT = startBase + i * tfMs
+                val cycle = i / 8
+                val pos = i % 8
+                val base = 2576.0 + cycle * 4.0
+                val wave = when (pos) {
+                    0 -> base + 0.0
+                    1 -> base + 1.5
+                    2 -> base + 3.0
+                    3 -> base + 4.8
+                    4 -> base + 3.2
+                    5 -> base + 2.0
+                    6 -> base + 1.2
+                    else -> base + 2.8
+                }
+                Candle(openT, openT + tfMs - 1L, wave - 0.5, wave + 1.1, wave - 1.1, wave + 0.7, 500.0, true)
+            }
+        }
+        val m1 = baseSeries.mapIndexed { i, v ->
+            val openT = endBase - (baseSeries.size - i) * 60_000L
+            Candle(openT, openT + 59_999L, v[0], v[1], v[2], v[3], 300.0, true)
+        }
+        val m3 = buildBullishHtf(180_000L)
+        val m5 = buildBullishHtf(300_000L)
+        val m15 = buildBullishHtf(900_000L)
+
+        // With threshold raised above the fixture's score (e.g., 99), engine must reject
+        val strictEngine = MultiTimeframeSignalEngine(
+            config = com.example.domain.engine.ScalpingEngineConfig(minScoreThreshold = 99)
+        )
+        val rejected = strictEngine.evaluate("XAUUSD", m15, m5, m3, m1)
+        assertNull("Signal with score < threshold must be rejected", rejected.activeSignal)
+        assertTrue(
+            rejected.developingSetup?.rejectionAudit?.any { it.contains("Confluence score", ignoreCase = true) } == true
+        )
+    }
+
+    @Test
+    fun `wide spread above 28 percent of 1m atr is rejected even when structure exists`() {
+        val m1 = (0 until 35).map { idx ->
+            val p = 2600.0 + (idx % 3) * 0.4
+            buildCandle(idx, p, p + 0.8, p - 0.6, p + 0.2, vol = 180.0)
+        }
+        val engine = MultiTimeframeSignalEngine()
+        val result = engine.evaluate(
+            symbol = "XAUUSD",
+            m15Candles = CandleUtils.aggregateCandles(m1, Timeframe.M15),
+            m5Candles = CandleUtils.aggregateCandles(m1, Timeframe.M5),
+            m3Candles = CandleUtils.aggregateCandles(m1, Timeframe.M3),
+            m1Candles = m1,
+            bid = 2600.0,
+            ask = 2601.5 // $1.50 spread >> 28% of ~$1.40 1M ATR
+        )
+        assertNull("Wide spread must block trade entry", result.activeSignal)
+        assertTrue(
+            result.developingSetup?.rejectionAudit?.any { it.contains("Spread", ignoreCase = true) } == true
+        )
+    }
+
+    @Test
+    fun `signal state manager enforces opposite-direction cooldown after stop loss`() {
+        val manager = SignalStateManager(oppositeDirectionCooldownMs = 180_000L, sameDirectionCooldownMs = 60_000L)
+        val buy = TradeSignal(
+            id = "SIG_SL_1",
+            setupSignature = "BTC_BUY_SL1",
+            symbol = "BTCUSDT",
+            direction = SignalDirection.BUY,
+            classification = SignalClassification.CONFIRMED_BUY,
+            executionType = EntryExecutionType.MARKET_ENTRY,
+            setupType = "SSL Sweep",
+            entryPrice = 50000.0,
+            stopLoss = 49940.0,
+            tp1 = 50080.0,
+            tp2 = 50120.0,
+            tp3 = 50160.0,
+            riskRewardTp1 = 1.33,
+            riskRewardTp2 = 2.0,
+            riskRewardTp3 = 2.67,
+            analysisTimeframe = Timeframe.M1,
+            htfBias15m = MarketBias.BULLISH,
+            mtfBias5m = MarketBias.BULLISH,
+            ltfBias3m = MarketBias.BULLISH,
+            liquiditySweepLevel = 49950.0,
+            liquiditySweepLabel = "SSL",
+            marketStructureConfirmation = "BULLISH MSS",
+            fvgOrObInfo = "FVG",
+            emaConfirmation = "EMA9>20",
+            rsiConfirmation = "RSI 48",
+            fibConfluenceInfo = "1.1x ATR SL",
+            validityConditions = "Confirmed",
+            invalidationConditions = "SL < 49940",
+            scoreBreakdown = ScoreBreakdown(30, 20, 18, 10, 5, 4, 8),
+            status = SignalStatus.ACTIVE,
+            createdAtMs = 1_000_000L,
+            anchorTimeMs = 940_000L,
+            entryActivatedAtMs = 1_000_000L
+        )
+        manager.registerSignal(buy)
+        // Stop loss hit at 1,060,000 ms
+        val slCandle = Candle(1_000_000L, 1_059_999L, 49995.0, 50005.0, 49930.0, 49935.0, 100.0, true)
+        val afterSl = manager.processExecutionCandle("BTCUSDT", slCandle, Timeframe.M1, nowMs = 1_060_000L)
+        assertEquals(SignalStatus.STOP_LOSS_HIT, afterSl?.status)
+
+        // Immediate opposite SELL 60s later (inside 180s cooldown) must be blocked
+        val oppSell = buy.copy(
+            id = "SIG_OPP_2",
+            setupSignature = "BTC_SELL_2",
+            direction = SignalDirection.SELL,
+            classification = SignalClassification.CONFIRMED_SELL,
+            entryPrice = 49930.0,
+            stopLoss = 49990.0,
+            tp1 = 49850.0,
+            createdAtMs = 1_120_000L
+        )
+        val blocked = manager.reconcile(
+            "BTCUSDT",
+            SignalEngineResult(oppSell, null, null, null, null, null, 1_120_000L),
+            null,
+            nowMs = 1_120_000L
+        )
+        assertEquals("Opposite flip inside cooldown should remain blocked", "SIG_SL_1", blocked.activeSignal?.id)
+
+        // After 180s cooldown expires, opposite SELL is allowed
+        val allowed = manager.reconcile(
+            "BTCUSDT",
+            SignalEngineResult(oppSell, null, null, null, null, null, 1_260_000L),
+            null,
+            nowMs = 1_260_000L
+        )
+        assertEquals("SIG_OPP_2", allowed.activeSignal?.id)
     }
 
     @Test

@@ -95,6 +95,7 @@ fun JournalScreen(
     var filterMode by remember { mutableStateOf(JournalFilterMode.ALL) }
     var symbolFilter by remember { mutableStateOf("ALL") }
     var outcomeFilter by remember { mutableStateOf<TradeOutcome?>(null) }
+    var detailEntry by remember { mutableStateOf<JournalEntry?>(null) }
     var editingEntry by remember { mutableStateOf<JournalEntry?>(null) }
     var showAddDialog by remember { mutableStateOf(false) }
 
@@ -133,9 +134,9 @@ fun JournalScreen(
                 .padding(innerPadding)
                 .padding(horizontal = 14.dp, vertical = 10.dp)
         ) {
-            Text("Trading Journal", style = MaterialTheme.typography.headlineSmall, color = TextPrimary)
+            Text("Paper Trade Journal", style = MaterialTheme.typography.headlineSmall, color = TextPrimary)
             Text(
-                text = "Executed trades and signal snapshots are tracked separately.",
+                text = "One unified record per trade tracking Entry, TP1/TP2/TP3, SL, screenshots, and AI post-trade review.",
                 style = MaterialTheme.typography.bodySmall,
                 color = TextSecondary
             )
@@ -195,7 +196,7 @@ fun JournalScreen(
                         val isBuy = entry.direction == SignalDirection.BUY
                         val dirCol = if (isBuy) BullishGreen else BearishRed
                         Surface(
-                            onClick = { editingEntry = entry },
+                            onClick = { detailEntry = entry },
                             color = CharcoalSurface,
                             shape = RoundedCornerShape(10.dp),
                             border = BorderStroke(1.dp, BorderHairline),
@@ -215,25 +216,14 @@ fun JournalScreen(
                                             Text(entry.direction.label, style = MaterialTheme.typography.labelSmall, color = dirCol, modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp))
                                         }
                                         Surface(
-                                            color = when {
-                                                entry.outcome == TradeOutcome.CONDITIONAL -> InstitutionalGoldDim
-                                                entry.wasExecuted -> BullishGreenDim
-                                                else -> ElevatedSurface
-                                            },
+                                            color = resultBadgeBg(entry.finalResult),
                                             shape = RoundedCornerShape(4.dp)
                                         ) {
                                             Text(
-                                                text = when {
-                                                    entry.outcome == TradeOutcome.CONDITIONAL -> "CONDITIONAL"
-                                                    entry.wasExecuted -> "ACTIVATED"
-                                                    else -> "SIGNAL ONLY"
-                                                },
+                                                text = if (!entry.wasExecuted && entry.outcome != TradeOutcome.CONDITIONAL) "SIGNAL ONLY" else entry.finalResult.label,
                                                 style = MaterialTheme.typography.labelSmall,
-                                                color = when {
-                                                    entry.outcome == TradeOutcome.CONDITIONAL -> InstitutionalGold
-                                                    entry.wasExecuted -> BullishGreen
-                                                    else -> TextSecondary
-                                                },
+                                                fontWeight = FontWeight.Bold,
+                                                color = if (!entry.wasExecuted && entry.outcome != TradeOutcome.CONDITIONAL) TextSecondary else resultBadgeText(entry.finalResult),
                                                 modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
                                             )
                                         }
@@ -255,37 +245,68 @@ fun JournalScreen(
                                         }
                                     }
                                 }
+                                val holdTxt = entry.holdingDurationMs?.let { " • Hold ${formatDurationShort(it)}" }.orEmpty()
                                 Text(
-                                    text = "${dtFmt.format(Date(entry.createdAtMs))} • ${entry.strategy} • ${entry.timeframe.uppercase(Locale.US)}",
+                                    text = "${entry.id} • ${dtFmt.format(Date(entry.createdAtMs))} • ${entry.timeframe.uppercase(Locale.US)}$holdTxt",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = TextSecondary
+                                )
+                                Text(
+                                    text = entry.strategy,
                                     style = MaterialTheme.typography.bodySmall,
                                     color = TextSecondary
                                 )
                                 Spacer(Modifier.height(6.dp))
                                 Text(
-                                    text = "E:${formatPrice(entry.actualEntry ?: entry.plannedEntry, dec)} | SL:${formatPrice(entry.stopLoss, dec)} | TP1:${formatPrice(entry.tp1, dec)} | R:R ${String.format(Locale.US, "%.2f", entry.riskRewardPlanned)}",
+                                    text = "E:${formatPrice(entry.actualEntry ?: entry.plannedEntry, dec)} | SL:${formatPrice(entry.stopLoss, dec)} | TP1:${formatPrice(entry.tp1, dec)} | TP2:${formatPrice(entry.tp2, dec)} | TP3:${formatPrice(entry.tp3, dec)}",
                                     style = MaterialTheme.typography.labelMedium,
                                     color = TextPrimary
                                 )
+                                if (entry.wasExecuted) {
+                                    Spacer(Modifier.height(6.dp))
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        MilestoneChip("TRIG", true, InstitutionalGold)
+                                        MilestoneChip("TP1", entry.tp1Hit, BullishGreen)
+                                        MilestoneChip("TP2", entry.tp2Hit, BullishGreen)
+                                        MilestoneChip("TP3", entry.tp3Hit, BullishGreen)
+                                        if (entry.slHit || entry.outcome == TradeOutcome.SL_HIT) {
+                                            MilestoneChip("SL", true, BearishRed)
+                                        }
+                                        Spacer(Modifier.weight(1f))
+                                        Text(
+                                            text = "Rem ${entry.remainingQtyPct}%",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (entry.remainingQtyPct > 0) InstitutionalGold else TextSecondary
+                                        )
+                                    }
+                                }
                                 if (entry.wasExecuted &&
-                                    entry.outcome != TradeOutcome.PENDING &&
-                                    entry.outcome != TradeOutcome.CONDITIONAL &&
-                                    entry.outcome != TradeOutcome.AMBIGUOUS &&
-                                    entry.outcome != TradeOutcome.UNVERIFIED
+                                    (entry.tp1Hit || entry.slHit || (
+                                        entry.outcome != TradeOutcome.PENDING &&
+                                            entry.outcome != TradeOutcome.CONDITIONAL &&
+                                            entry.outcome != TradeOutcome.AMBIGUOUS &&
+                                            entry.outcome != TradeOutcome.UNVERIFIED
+                                        ))
                                 ) {
                                     val rCol = if (entry.realizedRMultiple >= 0) BullishGreen else BearishRed
+                                    val usdSign = if (entry.realizedPnlUsd >= 0.0) "+" else "-"
+                                    val shotCountTxt = if (entry.screenshots.isNotEmpty()) " • ${entry.screenshots.size} charts" else ""
                                     Text(
-                                        text = "Exit: ${entry.actualExitPrice?.let { formatPrice(it, dec) } ?: "--"} • Realized: ${if (entry.realizedRMultiple >= 0) "+" else ""}${String.format(Locale.US, "%.2f", entry.realizedRMultiple)}R",
+                                        text = "Net: ${if (entry.realizedRMultiple >= 0) "+" else ""}${String.format(Locale.US, "%.2f", entry.realizedRMultiple)}R (${usdSign}$${String.format(Locale.US, "%.2f", kotlin.math.abs(entry.realizedPnlUsd))}) • R:R 1:${String.format(Locale.US, "%.2f", entry.riskRewardPlanned)}$shotCountTxt",
                                         style = MaterialTheme.typography.labelMedium,
                                         color = rCol,
-                                        modifier = Modifier.padding(top = 3.dp)
+                                        modifier = Modifier.padding(top = 4.dp)
                                     )
-                                }
-                                entry.outcomeVerificationNote?.takeIf { it.isNotBlank() }?.let { note ->
+                                } else if (entry.screenshots.isNotEmpty()) {
                                     Text(
-                                        text = note,
+                                        text = "${entry.screenshots.size} chart screenshot(s) attached • Tap for AI details",
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = TextSecondary,
-                                        modifier = Modifier.padding(top = 2.dp)
+                                        color = InstitutionalGold,
+                                        modifier = Modifier.padding(top = 3.dp)
                                     )
                                 }
                             }
@@ -294,6 +315,18 @@ fun JournalScreen(
                 }
             }
         }
+    }
+
+    detailEntry?.let { current ->
+        val latest = entries.firstOrNull { it.id == current.id } ?: current
+        TradeJournalDetailDialog(
+            entry = latest,
+            onDismiss = { detailEntry = null },
+            onRequestEdit = { target ->
+                detailEntry = null
+                editingEntry = target
+            }
+        )
     }
 
     editingEntry?.let { current ->
@@ -315,6 +348,23 @@ fun JournalScreen(
                 onAddManualTrade(sym, dir, ent, sl, tp1, tp2, tp3, exit, out, strat, notes)
                 showAddDialog = false
             }
+        )
+    }
+}
+
+@Composable
+private fun MilestoneChip(label: String, hit: Boolean, activeColor: androidx.compose.ui.graphics.Color) {
+    Surface(
+        color = if (hit) activeColor.copy(alpha = 0.2f) else ElevatedSurface,
+        shape = RoundedCornerShape(4.dp),
+        border = BorderStroke(1.dp, if (hit) activeColor else BorderHairline)
+    ) {
+        Text(
+            text = if (hit) "$label✓" else label,
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = if (hit) FontWeight.Bold else FontWeight.Normal,
+            color = if (hit) activeColor else TextSecondary,
+            modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
         )
     }
 }
