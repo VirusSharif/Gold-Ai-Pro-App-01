@@ -94,6 +94,22 @@ class MultiTimeframeSignalEngine(
         }
 
         val closedExec = SmcStructureAnalyzer.extractClosedCandles(execCandlesRaw)
+        val marketForecast = MarketPredictionEngine.predict(
+            symbol = symbol,
+            executionTimeframe = executionTimeframe,
+            closedExecCandles = closedExec,
+            m30 = m30,
+            m15 = m15,
+            m5 = m5,
+            m3 = m3,
+            execAnalysis = execAnalysis,
+            profile = profile,
+            config = config,
+            bid = bid,
+            ask = ask,
+            nowMs = nowMs
+        )
+
         val lastClosed = execAnalysis.lastClosedCandle
         if (lastClosed == null || closedExec.size < 20) {
             val emptyScore = ScoreBreakdown.create6Factor(0, 0, 0, 0, 0, 0)
@@ -146,7 +162,8 @@ class MultiTimeframeSignalEngine(
                 m30Analysis = m30,
                 bullishScenario = bullWarm,
                 bearishScenario = bearWarm,
-                scannerState = ProactiveSetupState.SCANNING
+                scannerState = ProactiveSetupState.SCANNING,
+                marketForecast = marketForecast
             )
         }
 
@@ -276,7 +293,8 @@ class MultiTimeframeSignalEngine(
             m30Analysis = m30,
             bullishScenario = bullishScenario,
             bearishScenario = bearishScenario,
-            scannerState = overallState
+            scannerState = overallState,
+            marketForecast = marketForecast
         )
     }
 

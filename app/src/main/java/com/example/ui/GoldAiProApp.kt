@@ -195,6 +195,10 @@ fun GoldAiProApp(
                         PerformanceScreen(
                             stats = performanceStats,
                             selectedPeriod = reportPeriod,
+                            symbol = uiState.selectedSymbol.symbol,
+                            forecastValidationReport = uiState.forecastValidationReport,
+                            isRunningForecastValidation = uiState.isRunningForecastValidation,
+                            onRunForecastValidation = viewModel::runForecastValidation,
                             onSelectPeriod = viewModel::setReportPeriod,
                             onBuildCsv = viewModel::buildCsvExport,
                             onBuildJsonBackup = viewModel::buildJsonBackup,

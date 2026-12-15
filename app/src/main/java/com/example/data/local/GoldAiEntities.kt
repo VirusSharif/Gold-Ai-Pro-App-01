@@ -79,3 +79,30 @@ data class ChartDrawingEntity(
     val colorHex: Long,
     val createdAtMs: Long
 )
+
+@Entity(tableName = "market_forecasts")
+data class ForecastEntity(
+    @PrimaryKey val id: String,
+    val symbol: String,
+    val executionTimeframe: String,
+    val createdAtMs: Long,
+    val updatedAtMs: Long,
+    val revisionNumber: Int,
+    val previousForecastId: String?,
+    val revisionReason: String?,
+    val status: String,
+    val currentPrice: Double,
+    val predictedDirection: String,
+    val predictedBehavior: String,
+    val confidenceLevel: String,
+    val expectedMovePoints: Double,
+    val target1: Double?,
+    val target2: Double?,
+    val target3: Double?,
+    val bullishProb: Double,
+    val bearishProb: Double,
+    val reversalProb: Double,
+    val tp1Prob: Double,
+    val slBeforeTpProb: Double,
+    val payloadJson: String
+)

@@ -9,13 +9,14 @@ import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
-    entities = [JournalEntryEntity::class, ChartDrawingEntity::class],
-    version = 3,
+    entities = [JournalEntryEntity::class, ChartDrawingEntity::class, ForecastEntity::class],
+    version = 4,
     exportSchema = false
 )
 abstract class GoldAiDatabase : RoomDatabase() {
     abstract fun journalDao(): JournalDao
     abstract fun chartDrawingDao(): ChartDrawingDao
+    abstract fun forecastDao(): ForecastDao
 
     companion object {
         @Volatile
@@ -66,6 +67,41 @@ abstract class GoldAiDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `market_forecasts` (
+                        `id` TEXT NOT NULL,
+                        `symbol` TEXT NOT NULL,
+                        `executionTimeframe` TEXT NOT NULL,
+                        `createdAtMs` INTEGER NOT NULL,
+                        `updatedAtMs` INTEGER NOT NULL,
+                        `revisionNumber` INTEGER NOT NULL,
+                        `previousForecastId` TEXT,
+                        `revisionReason` TEXT,
+                        `status` TEXT NOT NULL,
+                        `currentPrice` REAL NOT NULL,
+                        `predictedDirection` TEXT NOT NULL,
+                        `predictedBehavior` TEXT NOT NULL,
+                        `confidenceLevel` TEXT NOT NULL,
+                        `expectedMovePoints` REAL NOT NULL,
+                        `target1` REAL,
+                        `target2` REAL,
+                        `target3` REAL,
+                        `bullishProb` REAL NOT NULL,
+                        `bearishProb` REAL NOT NULL,
+                        `reversalProb` REAL NOT NULL,
+                        `tp1Prob` REAL NOT NULL,
+                        `slBeforeTpProb` REAL NOT NULL,
+                        `payloadJson` TEXT NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
         fun getInstance(context: Context): GoldAiDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -73,7 +109,7 @@ abstract class GoldAiDatabase : RoomDatabase() {
                     GoldAiDatabase::class.java,
                     "gold_ai_pro_local.db"
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
                     .build()
                     .also { INSTANCE = it }
             }

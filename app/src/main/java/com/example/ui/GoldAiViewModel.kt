@@ -3,6 +3,7 @@ package com.example.ui
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.data.local.ForecastRepository
 import com.example.data.local.GoldAiDatabase
 import com.example.data.local.JournalRepository
 import com.example.data.local.SettingsRepository
@@ -14,14 +15,17 @@ import com.example.data.market.MarketDataRepository
 import com.example.data.market.MarketDataValidator
 import com.example.data.market.TickStreamGuard
 import com.example.data.market.TickValidationResult
+import com.example.domain.engine.ForecastStateManager
 import com.example.domain.engine.JournalAnalyticsCalculator
 import com.example.domain.engine.MarketExecutionTick
 import com.example.domain.engine.MultiTimeframeSignalEngine
 import com.example.domain.engine.PaperTradeLifecycleEngine
 import com.example.domain.engine.ProactiveScenarioPlanner
+import com.example.domain.engine.ScalpingBacktester
 import com.example.domain.engine.ScalpingEngineConfig
 import com.example.domain.engine.SignalStateManager
 import com.example.domain.engine.SmcStructureAnalyzer
+import com.example.domain.engine.WalkForwardForecastReport
 import com.example.domain.model.AssetClass
 import com.example.domain.model.Candle
 import com.example.domain.model.ChartDrawing
@@ -90,7 +94,9 @@ data class TerminalUiState(
     val isSignalBoxVisibleOnChart: Boolean = true,
     val isFullScreenChart: Boolean = false,
     val positionBoxPresentations: Map<String, PositionBoxPresentation> = emptyMap(),
-    val selectedPositionBoxSignalId: String? = null
+    val selectedPositionBoxSignalId: String? = null,
+    val forecastValidationReport: WalkForwardForecastReport? = null,
+    val isRunningForecastValidation: Boolean = false
 )
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -98,9 +104,11 @@ class GoldAiViewModel(application: Application) : AndroidViewModel(application) 
 
     private val database = GoldAiDatabase.getInstance(application)
     private val journalRepo = JournalRepository(database.journalDao(), database.chartDrawingDao())
+    private val forecastRepo = ForecastRepository(database.forecastDao())
     private val settingsRepo = SettingsRepository(application)
     private val marketRepo = MarketDataRepository()
     private val signalStateManager = SignalStateManager()
+    private val forecastStateManager = ForecastStateManager()
 
     private val _uiState = MutableStateFlow(TerminalUiState())
     val uiState: StateFlow<TerminalUiState> = _uiState.asStateFlow()
@@ -174,15 +182,31 @@ class GoldAiViewModel(application: Application) : AndroidViewModel(application) 
             signalStateManager.moveSlToBreakevenAfterTp1 = saved.moveSlToBeAfterTp1
             val sym = SupportedMarkets.find(saved.selectedSymbol)
             val tf = Timeframe.fromCode(saved.selectedTimeframe)
+            val persistedForecasts = runCatching { forecastRepo.getRecentForecastsOnce(sym.symbol) }.getOrElse { emptyList() }
+            if (persistedForecasts.isNotEmpty()) {
+                forecastStateManager.restoreHistory(sym.symbol, persistedForecasts)
+            }
             val restoredActive = signalStateManager.getLockedSignal(sym.symbol)
+            val restoredForecast = forecastStateManager.getActiveForecast(sym.symbol)
+            val restoredFcHistory = forecastStateManager.getHistory(sym.symbol)
             _uiState.update {
                 it.copy(
                     selectedSymbol = sym,
                     selectedTimeframe = tf,
                     isSignalBoxVisibleOnChart = saved.showSignalPositionBox,
-                    signalResult = restoredActive?.let { sig ->
-                        SignalEngineResult(sig, null, null, null, null, null, sig.createdAtMs)
-                    } ?: it.signalResult
+                    signalResult = if (restoredActive != null || restoredForecast != null) {
+                        SignalEngineResult(
+                            activeSignal = restoredActive,
+                            developingSetup = null,
+                            m15Analysis = null,
+                            m5Analysis = null,
+                            m3Analysis = null,
+                            m1Analysis = null,
+                            evaluatedAtMs = restoredActive?.createdAtMs ?: restoredForecast?.createdAtMs ?: System.currentTimeMillis(),
+                            marketForecast = restoredForecast,
+                            forecastHistory = restoredFcHistory
+                        )
+                    } else it.signalResult
                 )
             }
             loadMarketAndStartStreams(sym, tf, triggerAnalysis = true)
@@ -210,18 +234,48 @@ class GoldAiViewModel(application: Application) : AndroidViewModel(application) 
         lastSeen1mBucketBySymbol.remove(symbol.symbol)
         viewModelScope.launch { settingsRepo.updateSelectedSymbol(symbol.symbol) }
         _uiState.update {
+            val lockedSig = signalStateManager.getLockedSignal(symbol.symbol)
+            val lockedFc = forecastStateManager.getActiveForecast(symbol.symbol)
             it.copy(
                 selectedSymbol = symbol,
                 candles = emptyList(),
                 ticker = null,
                 chartAnalysis = null,
-                signalResult = signalStateManager.getLockedSignal(symbol.symbol)?.let { locked ->
-                    SignalEngineResult(locked, null, null, null, null, null, locked.createdAtMs)
-                },
+                signalResult = if (lockedSig != null || lockedFc != null) {
+                    SignalEngineResult(
+                        activeSignal = lockedSig,
+                        developingSetup = null,
+                        m15Analysis = null,
+                        m5Analysis = null,
+                        m3Analysis = null,
+                        m1Analysis = null,
+                        evaluatedAtMs = lockedSig?.createdAtMs ?: lockedFc?.createdAtMs ?: System.currentTimeMillis(),
+                        marketForecast = lockedFc,
+                        forecastHistory = forecastStateManager.getHistory(symbol.symbol)
+                    )
+                } else null,
                 selectedDrawingId = null,
                 selectedPositionBoxSignalId = null,
+                forecastValidationReport = null,
                 errorMessage = null
             )
+        }
+        viewModelScope.launch {
+            val persisted = runCatching { forecastRepo.getRecentForecastsOnce(symbol.symbol) }.getOrElse { emptyList() }
+            if (persisted.isNotEmpty() && _uiState.value.selectedSymbol.symbol == symbol.symbol) {
+                forecastStateManager.restoreHistory(symbol.symbol, persisted)
+                _uiState.update { st ->
+                    val cur = st.signalResult
+                    if (cur != null && cur.forecastHistory.isEmpty()) {
+                        st.copy(
+                            signalResult = cur.copy(
+                                marketForecast = cur.marketForecast ?: forecastStateManager.getActiveForecast(symbol.symbol),
+                                forecastHistory = forecastStateManager.getHistory(symbol.symbol)
+                            )
+                        )
+                    } else st
+                }
+            }
         }
         loadMarketAndStartStreams(symbol, _uiState.value.selectedTimeframe, triggerAnalysis = true)
     }
@@ -420,11 +474,23 @@ class GoldAiViewModel(application: Application) : AndroidViewModel(application) 
                                         }
                                         syncSignalLifecycleToJournal(updatedLocked, prevLocked)
 
+                                        val prevForecast = forecastStateManager.getActiveForecast(symbol.symbol)
+                                        val updatedForecast = forecastStateManager.monitorWithLiveTick(
+                                            symbol = symbol.symbol,
+                                            livePrice = validation.normalizedPrice,
+                                            nowMs = validation.timestampMs
+                                        )
+                                        if (updatedForecast != null && updatedForecast != prevForecast) {
+                                            viewModelScope.launch { runCatching { forecastRepo.saveForecast(updatedForecast) } }
+                                        }
+
                                         val curSigRes = _uiState.value.signalResult
                                         val syncedSigRes = if (curSigRes != null) {
-                                            val withLocked = if (updatedLocked != null) {
-                                                curSigRes.copy(activeSignal = updatedLocked)
-                                            } else curSigRes
+                                            val withLocked = curSigRes.copy(
+                                                activeSignal = updatedLocked ?: curSigRes.activeSignal,
+                                                marketForecast = updatedForecast ?: curSigRes.marketForecast,
+                                                forecastHistory = forecastStateManager.getHistory(symbol.symbol).ifEmpty { curSigRes.forecastHistory }
+                                            )
                                             // O(1) live-tick monitoring of prepared scenarios (no heavy full history rescan on ticks)
                                             ProactiveScenarioPlanner.monitorWithLiveTick(
                                                 result = withLocked,
@@ -548,11 +614,22 @@ class GoldAiViewModel(application: Application) : AndroidViewModel(application) 
                                             timeframe = Timeframe.M1
                                         )
                                         syncSignalLifecycleToJournal(nextSig, prevSig)
+                                        val prevFc = forecastStateManager.getActiveForecast(symbol.symbol)
+                                        val nextFc = forecastStateManager.monitorWithLiveTick(
+                                            symbol = symbol.symbol,
+                                            livePrice = m1Validation.normalizedPrice,
+                                            nowMs = m1Validation.timestampMs
+                                        )
+                                        if (nextFc != null && nextFc != prevFc) {
+                                            viewModelScope.launch { runCatching { forecastRepo.saveForecast(nextFc) } }
+                                        }
                                         val curRes = _uiState.value.signalResult
                                         if (curRes != null) {
-                                            val withLocked = if (nextSig != null && nextSig != curRes.activeSignal) {
-                                                curRes.copy(activeSignal = nextSig)
-                                            } else curRes
+                                            val withLocked = curRes.copy(
+                                                activeSignal = nextSig ?: curRes.activeSignal,
+                                                marketForecast = nextFc ?: curRes.marketForecast,
+                                                forecastHistory = forecastStateManager.getHistory(symbol.symbol).ifEmpty { curRes.forecastHistory }
+                                            )
                                             val monitored = ProactiveScenarioPlanner.monitorWithLiveTick(
                                                 result = withLocked,
                                                 livePrice = m1Validation.normalizedPrice,
@@ -857,11 +934,28 @@ class GoldAiViewModel(application: Application) : AndroidViewModel(application) 
                 executionTimeframe = execTf
             )
             val prevSig = signalStateManager.getLockedSignal(symbol.symbol)
-            val stableResult = signalStateManager.reconcile(
+            val reconciledSigResult = signalStateManager.reconcile(
                 symbol = symbol.symbol,
                 engineResult = rawEngineResult,
                 latestExecutionM1Candle = bundle.m1.lastOrNull()
             )
+            val stableResult = rawEngineResult.marketForecast?.let { candidateForecast ->
+                val fcRec = forecastStateManager.reconcile(
+                    symbol = symbol.symbol,
+                    candidate = candidateForecast,
+                    latestExecCandle = bundle.m1.lastOrNull(),
+                    nowMs = rawEngineResult.evaluatedAtMs
+                )
+                if (fcRec.changedRecords.isNotEmpty()) {
+                    viewModelScope.launch {
+                        runCatching { forecastRepo.saveForecasts(fcRec.changedRecords) }
+                    }
+                }
+                reconciledSigResult.copy(
+                    marketForecast = fcRec.activeForecast,
+                    forecastHistory = fcRec.history
+                )
+            } ?: reconciledSigResult
 
             if (bundle.m1.isNotEmpty()) {
                 cachedM1CandlesBySymbol[symbol.symbol] = bundle.m1
@@ -951,6 +1045,57 @@ class GoldAiViewModel(application: Application) : AndroidViewModel(application) 
                 } else {
                     it.copy(isProactiveScanning = false)
                 }
+            }
+        }
+    }
+
+    /**
+     * Runs empirical out-of-sample walk-forward forecast & target validation on historical 1M candles.
+     */
+    fun runForecastValidation() {
+        if (_uiState.value.isRunningForecastValidation) return
+        val st = _uiState.value
+        val sym = st.selectedSymbol
+        viewModelScope.launch {
+            _uiState.update { it.copy(isRunningForecastValidation = true) }
+            val key = settings.value.twelveDataApiKey
+            val curConfig = settings.value.let {
+                ScalpingEngineConfig(
+                    minRiskRewardTp1 = it.minRiskReward,
+                    atrStopBufferMultiplier = it.atrStopBufferMultiplier,
+                    minSlAtrMultiple = it.minSlAtrMultiple,
+                    maxSlAtrMultiple = it.maxSlAtrMultiple,
+                    minScoreThreshold = it.minScoreThreshold
+                )
+            }
+            val cached = cachedM1CandlesBySymbol[sym.symbol].orEmpty()
+            val historyM1 = if (cached.size >= 360) {
+                cached
+            } else {
+                marketRepo.fetchSnapshot(
+                    symbol = sym,
+                    timeframe = Timeframe.M1,
+                    limit = 1000,
+                    optionalTwelveDataKey = key,
+                    lockedProviderId = activeProviderId
+                ).getOrNull()?.candles ?: cached.ifEmpty {
+                    if (st.selectedTimeframe == Timeframe.M1) st.candles else emptyList()
+                }
+            }
+            val daily = dailyCacheBySymbol[sym.symbol].orEmpty()
+            val report = withContext(Dispatchers.Default) {
+                ScalpingBacktester().validateForecastsWalkForward(
+                    symbol = sym.symbol,
+                    allM1Candles = historyM1,
+                    dailyCandles = daily,
+                    config = curConfig
+                )
+            }
+            _uiState.update {
+                it.copy(
+                    forecastValidationReport = report,
+                    isRunningForecastValidation = false
+                )
             }
         }
     }

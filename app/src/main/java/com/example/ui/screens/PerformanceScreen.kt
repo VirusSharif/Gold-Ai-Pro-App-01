@@ -54,6 +54,10 @@ import java.util.Locale
 fun PerformanceScreen(
     stats: PerformanceStats,
     selectedPeriod: ReportPeriod,
+    symbol: String,
+    forecastValidationReport: com.example.domain.engine.WalkForwardForecastReport?,
+    isRunningForecastValidation: Boolean,
+    onRunForecastValidation: () -> Unit,
     onSelectPeriod: (ReportPeriod) -> Unit,
     onBuildCsv: () -> String,
     onBuildJsonBackup: () -> String,
@@ -155,6 +159,16 @@ fun PerformanceScreen(
                 StatCard("TP1 / TP2 / TP3 / SL", "${fmt0(stats.tp1HitRatePercent)}% / ${fmt0(stats.tp2HitRatePercent)}% / ${fmt0(stats.tp3HitRatePercent)}% / ${fmt0(stats.slHitRatePercent)}%", TextPrimary, Modifier.weight(1f))
                 StatCard("Best / Worst", "${stats.bestPerformingSymbol ?: "--"} / ${stats.worstPerformingSymbol ?: "--"}", InstitutionalGold, Modifier.weight(1f))
             }
+        }
+
+        // Prediction Engine Walk-Forward Validation
+        item {
+            ForecastValidationSection(
+                symbol = symbol,
+                report = forecastValidationReport,
+                isRunning = isRunningForecastValidation,
+                onRunValidation = onRunForecastValidation
+            )
         }
 
         // Equity Curve Canvas

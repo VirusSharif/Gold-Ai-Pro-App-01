@@ -44,3 +44,18 @@ interface ChartDrawingDao {
     @Query("DELETE FROM chart_drawings WHERE symbol = :symbol AND timeframe = :timeframe")
     suspend fun clearForSymbolTimeframe(symbol: String, timeframe: String)
 }
+
+@Dao
+interface ForecastDao {
+    @Query("SELECT * FROM market_forecasts WHERE symbol = :symbol ORDER BY createdAtMs DESC LIMIT :limit")
+    fun observeRecentForSymbol(symbol: String, limit: Int = 30): Flow<List<ForecastEntity>>
+
+    @Query("SELECT * FROM market_forecasts WHERE symbol = :symbol ORDER BY createdAtMs DESC LIMIT :limit")
+    suspend fun getRecentForSymbolOnce(symbol: String, limit: Int = 30): List<ForecastEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertForecast(entity: ForecastEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAll(entities: List<ForecastEntity>)
+}

@@ -184,7 +184,21 @@ fun SignalAnalysisScreen(
             }
         }
 
-        // 2. Confirmed / Active Signal Card (only when strict >= 80 & all gates pass)
+        // 2. AI Market Direction & Price Target Prediction Dashboard (distinct from executable TradeSignal)
+        val forecast = result?.marketForecast
+        if (forecast != null) {
+            item {
+                PredictionDashboardCard(
+                    forecast = forecast,
+                    forecastHistory = result.forecastHistory,
+                    livePrice = uiState.ticker?.lastPrice,
+                    dec = dec,
+                    dtFmt = dtFmt
+                )
+            }
+        }
+
+        // 3. Confirmed / Active Trade Signal Card (only when strict >= 70/80 & all execution gates pass)
         if (active != null) {
             item {
                 ActiveTradeSignalCard(

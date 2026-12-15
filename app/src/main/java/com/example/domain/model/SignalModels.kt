@@ -364,7 +364,9 @@ data class SignalEngineResult(
     val m30Analysis: TimeframeAnalysis? = null,
     val bullishScenario: ProactiveScenario? = null,
     val bearishScenario: ProactiveScenario? = null,
-    val scannerState: ProactiveSetupState = if (activeSignal != null) ProactiveSetupState.ACTIVE_SIGNAL else ProactiveSetupState.SCANNING
+    val scannerState: ProactiveSetupState = if (activeSignal != null) ProactiveSetupState.ACTIVE_SIGNAL else ProactiveSetupState.SCANNING,
+    val marketForecast: MarketForecast? = null,
+    val forecastHistory: List<MarketForecast> = emptyList()
 )
 
 enum class DrawingToolType(val label: String, val shortCode: String) {

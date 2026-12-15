@@ -3,13 +3,20 @@ package com.example.domain.engine
 import com.example.data.market.CandleUtils
 import com.example.domain.model.AssetClass
 import com.example.domain.model.Candle
+import com.example.domain.model.ConfidenceLevel
 import com.example.domain.model.EntryExecutionType
+import com.example.domain.model.ForecastRegimeAccuracy
+import com.example.domain.model.ForecastTimeframeAccuracy
+import com.example.domain.model.ForecastValidationSummary
+import com.example.domain.model.MarketBias
+import com.example.domain.model.MarketForecast
 import com.example.domain.model.ScalpSetupModel
 import com.example.domain.model.SignalDirection
 import com.example.domain.model.Timeframe
 import com.example.domain.model.TradeSignal
 import kotlin.math.abs
 import kotlin.math.max
+import kotlin.math.min
 
 data class BacktestTradeRecord(
     val signalId: String,
@@ -92,6 +99,12 @@ data class WalkForwardBacktestReport(
     val executionTimeframe: Timeframe,
     val inSample: BacktestMetrics,
     val outOfSample: BacktestMetrics
+)
+
+data class WalkForwardForecastReport(
+    val symbol: String,
+    val inSample: ForecastValidationSummary,
+    val outOfSample: ForecastValidationSummary
 )
 
 /**
@@ -625,5 +638,295 @@ class ScalpingBacktester(
         totalExecutionCostR = 0.0,
         perModelStats = emptyMap(),
         trades = emptyList()
+    )
+
+    private data class ForecastEvalOutcome(
+        val forecast: MarketForecast,
+        val directionCorrect: Boolean,
+        val hitTp1: Boolean,
+        val hitTp2: Boolean,
+        val hitTp3: Boolean,
+        val hitSlBeforeTp: Boolean,
+        val forecastErrorPoints: Double,
+        val targetDistanceErrorPoints: Double,
+        val realizedMovePoints: Double,
+        val timeToTargetMinutes: Double?,
+        val brierSquaredError: Double
+    )
+
+    fun validateForecastsWalkForward(
+        symbol: String,
+        allM1Candles: List<Candle>,
+        dailyCandles: List<Candle> = emptyList(),
+        trainFraction: Double = 0.50,
+        timeframes: List<Timeframe> = listOf(Timeframe.M1, Timeframe.M3, Timeframe.M5, Timeframe.M15),
+        config: ScalpingEngineConfig = ScalpingEngineConfig()
+    ): WalkForwardForecastReport {
+        val closed = allM1Candles.filter { it.isClosed }.sortedBy { it.openTimeMs }
+        val minWarmup = max(warmupBars1m, 120)
+        val splitIdx = (closed.size * trainFraction).toInt()
+            .coerceIn(minWarmup + 20, (closed.size - 25).coerceAtLeast(minWarmup))
+
+        val inSample = evaluateForecastWindow(
+            splitName = "IN_SAMPLE",
+            symbol = symbol,
+            history = closed.subList(0, splitIdx),
+            startIdx = minWarmup.coerceAtMost(splitIdx - 1),
+            endIdx = splitIdx - 1,
+            dailyCandles = dailyCandles,
+            timeframes = timeframes,
+            config = config
+        )
+        val outOfSample = evaluateForecastWindow(
+            splitName = "OUT_OF_SAMPLE",
+            symbol = symbol,
+            history = closed,
+            startIdx = splitIdx,
+            endIdx = closed.lastIndex,
+            dailyCandles = dailyCandles,
+            timeframes = timeframes,
+            config = config
+        )
+        return WalkForwardForecastReport(
+            symbol = symbol,
+            inSample = inSample,
+            outOfSample = outOfSample
+        )
+    }
+
+    private fun evaluateForecastWindow(
+        splitName: String,
+        symbol: String,
+        history: List<Candle>,
+        startIdx: Int,
+        endIdx: Int,
+        dailyCandles: List<Candle>,
+        timeframes: List<Timeframe>,
+        config: ScalpingEngineConfig
+    ): ForecastValidationSummary {
+        if (history.size < 80 || startIdx >= endIdx) {
+            return emptyForecastSummary(splitName, symbol)
+        }
+        val profile = ScalpingProfiles.forSymbol(symbol)
+        val spread = profile.estimatedSpreadPrice
+        val slippage = profile.estimatedSlippagePrice
+        val outcomes = mutableListOf<ForecastEvalOutcome>()
+
+        for (tf in timeframes) {
+            val tfMinutes = max(1, (tf.intervalMs / 60_000L).toInt())
+            val minNeededM1 = max(80, tfMinutes * 24)
+            val evalStride = max(4, tfMinutes * 3)
+            val windowLookback = max(420, tfMinutes * 60)
+
+            var i = max(startIdx, minNeededM1)
+            while (i <= endIdx - 12) {
+                val winStart = max(0, i - windowLookback)
+                val m1Slice = history.subList(winStart, i + 1)
+                val m3Slice = CandleUtils.aggregateCandles(m1Slice, Timeframe.M3)
+                val m5Slice = CandleUtils.aggregateCandles(m1Slice, Timeframe.M5)
+                val m15Slice = CandleUtils.aggregateCandles(m1Slice, Timeframe.M15)
+                val m30Slice = CandleUtils.aggregateCandles(m1Slice, Timeframe.M30)
+                val validDaily = dailyCandles.filter { it.closeTimeMs <= history[i].closeTimeMs }
+
+                val m30 = if (m30Slice.size >= 15) SmcStructureAnalyzer.analyzeTimeframe(Timeframe.M30, m30Slice, validDaily) else null
+                val m15 = SmcStructureAnalyzer.analyzeTimeframe(Timeframe.M15, m15Slice, validDaily)
+                val m5 = SmcStructureAnalyzer.analyzeTimeframe(Timeframe.M5, m5Slice, validDaily, externalLiquidityPools = m15.liquidityLevels)
+                val m3 = SmcStructureAnalyzer.analyzeTimeframe(Timeframe.M3, m3Slice, validDaily, externalLiquidityPools = m15.liquidityLevels + m5.liquidityLevels)
+                val m1 = SmcStructureAnalyzer.analyzeTimeframe(Timeframe.M1, m1Slice, validDaily, externalLiquidityPools = m15.liquidityLevels + m5.liquidityLevels + m3.liquidityLevels)
+
+                val execCandles = when (tf) {
+                    Timeframe.M3 -> m3Slice
+                    Timeframe.M5 -> m5Slice
+                    Timeframe.M15 -> m15Slice
+                    else -> m1Slice
+                }
+                val execAnalysis = when (tf) {
+                    Timeframe.M3 -> m3
+                    Timeframe.M5 -> m5
+                    Timeframe.M15 -> m15
+                    else -> m1
+                }
+
+                if (execCandles.size >= 24) {
+                    val forecast = MarketPredictionEngine.predict(
+                        symbol = symbol,
+                        executionTimeframe = tf,
+                        closedExecCandles = execCandles,
+                        m30 = m30,
+                        m15 = m15,
+                        m5 = m5,
+                        m3 = m3,
+                        execAnalysis = execAnalysis,
+                        profile = profile,
+                        config = config,
+                        bid = null,
+                        ask = null,
+                        nowMs = history[i].closeTimeMs
+                    )
+                    if (forecast.confidenceLevel != ConfidenceLevel.INSUFFICIENT_EVIDENCE &&
+                        forecast.predictedDirection != MarketBias.NEUTRAL &&
+                        forecast.target1 != null &&
+                        forecast.plannedStopLoss != null
+                    ) {
+                        outcomes.add(
+                            scoreForecastAgainstFutureBars(
+                                forecast = forecast,
+                                futureM1Bars = history.subList(i + 1, min(history.size, i + 1 + max(12, forecast.expectedHorizonMaxMinutes))),
+                                spread = spread,
+                                slippage = slippage,
+                                commBps = if (profile.assetClass == AssetClass.CRYPTO) cryptoCommissionPerSideBps else fxMetalsCommissionPerSideBps
+                            )
+                        )
+                    }
+                }
+                i += evalStride
+            }
+        }
+
+        if (outcomes.isEmpty()) {
+            return emptyForecastSummary(splitName, symbol)
+        }
+
+        val n = outcomes.size.toDouble()
+        val regimeBreakdowns = outcomes.groupBy { it.forecast.mathMetrics.marketRegime }.map { (regime, list) ->
+            val rn = list.size.toDouble()
+            val times = list.mapNotNull { it.timeToTargetMinutes }
+            ForecastRegimeAccuracy(
+                regime = regime,
+                forecastsEvaluated = list.size,
+                directionalAccuracyPercent = (list.count { it.directionCorrect } / rn) * 100.0,
+                tp1HitRatePercent = (list.count { it.hitTp1 } / rn) * 100.0,
+                slBeforeTpRatePercent = (list.count { it.hitSlBeforeTp } / rn) * 100.0,
+                meanForecastErrorPoints = list.map { it.forecastErrorPoints }.average(),
+                avgTimeToTargetMinutes = if (times.isNotEmpty()) times.average() else 0.0
+            )
+        }.sortedByDescending { it.forecastsEvaluated }
+
+        val timeframeBreakdowns = outcomes.groupBy { it.forecast.executionTimeframe }.map { (tf, list) ->
+            val tn = list.size.toDouble()
+            val times = list.mapNotNull { it.timeToTargetMinutes }
+            ForecastTimeframeAccuracy(
+                timeframe = tf,
+                forecastsEvaluated = list.size,
+                directionalAccuracyPercent = (list.count { it.directionCorrect } / tn) * 100.0,
+                tp1HitRatePercent = (list.count { it.hitTp1 } / tn) * 100.0,
+                slBeforeTpRatePercent = (list.count { it.hitSlBeforeTp } / tn) * 100.0,
+                meanTargetDistanceErrorPoints = list.map { it.targetDistanceErrorPoints }.average(),
+                avgTimeToTargetMinutes = if (times.isNotEmpty()) times.average() else 0.0
+            )
+        }.sortedBy { it.timeframe.intervalMs }
+
+        val targetTimes = outcomes.mapNotNull { it.timeToTargetMinutes }
+        return ForecastValidationSummary(
+            splitName = splitName,
+            symbol = symbol,
+            forecastsEvaluated = outcomes.size,
+            directionalAccuracyPercent = (outcomes.count { it.directionCorrect } / n) * 100.0,
+            tp1HitRatePercent = (outcomes.count { it.hitTp1 } / n) * 100.0,
+            tp2HitRatePercent = (outcomes.count { it.hitTp2 } / n) * 100.0,
+            tp3HitRatePercent = (outcomes.count { it.hitTp3 } / n) * 100.0,
+            slBeforeTpRatePercent = (outcomes.count { it.hitSlBeforeTp } / n) * 100.0,
+            meanForecastErrorPoints = outcomes.map { it.forecastErrorPoints }.average(),
+            meanTargetDistanceErrorPoints = outcomes.map { it.targetDistanceErrorPoints }.average(),
+            meanPredictedMovePoints = outcomes.map { it.forecast.expectedMovePoints }.average(),
+            meanRealizedMovePoints = outcomes.map { it.realizedMovePoints }.average(),
+            avgTimeToTargetMinutes = if (targetTimes.isNotEmpty()) targetTimes.average() else 0.0,
+            brierCalibrationError = outcomes.map { it.brierSquaredError }.average(),
+            predictedTp1ProbAvgPercent = outcomes.map { it.forecast.tp1Prob * 100.0 }.average(),
+            empiricalTp1HitRatePercent = (outcomes.count { it.hitTp1 } / n) * 100.0,
+            regimeBreakdowns = regimeBreakdowns,
+            timeframeBreakdowns = timeframeBreakdowns
+        )
+    }
+
+    private fun scoreForecastAgainstFutureBars(
+        forecast: MarketForecast,
+        futureM1Bars: List<Candle>,
+        spread: Double,
+        slippage: Double,
+        commBps: Double
+    ): ForecastEvalOutcome {
+        val isBuy = forecast.predictedDirection == MarketBias.BULLISH
+        val refPrice = forecast.currentPrice
+        val sl = forecast.plannedStopLoss ?: refPrice
+        val tp1 = forecast.target1 ?: refPrice
+        val tp2 = forecast.target2 ?: tp1
+        val tp3 = forecast.target3 ?: tp2
+        val roundTripCost = spread + slippage * 2.0 + refPrice * (commBps * 2.0 / 10_000.0)
+
+        var hitTp1 = false
+        var hitTp2 = false
+        var hitTp3 = false
+        var hitSlBeforeTp = false
+        var timeToTp1Min: Double? = null
+        var maxFavorable = 0.0
+
+        for (bar in futureM1Bars) {
+            val fav = if (isBuy) bar.high - refPrice - roundTripCost else refPrice - bar.low - roundTripCost
+            if (fav > maxFavorable) maxFavorable = fav
+
+            val slHit = if (isBuy) bar.low <= sl + slippage else bar.high >= sl - slippage
+            val tp1HitNow = if (isBuy) bar.high >= tp1 + roundTripCost * 0.5 else bar.low <= tp1 - roundTripCost * 0.5
+            val tp2HitNow = if (isBuy) bar.high >= tp2 + roundTripCost * 0.5 else bar.low <= tp2 - roundTripCost * 0.5
+            val tp3HitNow = if (isBuy) bar.high >= tp3 + roundTripCost * 0.5 else bar.low <= tp3 - roundTripCost * 0.5
+
+            // Conservative worst-case: if SL hits before TP1 (or same bar), SL wins
+            if (slHit && !hitTp1) {
+                hitSlBeforeTp = true
+                break
+            }
+            if (!hitTp1 && tp1HitNow) {
+                hitTp1 = true
+                timeToTp1Min = max(1.0, (bar.closeTimeMs - forecast.createdAtMs) / 60_000.0)
+            }
+            if (!hitTp2 && tp2HitNow) hitTp2 = true
+            if (!hitTp3 && tp3HitNow) hitTp3 = true
+
+            if (slHit) break
+        }
+
+        val endClose = futureM1Bars.lastOrNull()?.close ?: refPrice
+        val netDirMove = if (isBuy) endClose - refPrice else refPrice - endClose
+        val directionCorrect = hitTp1 || (!hitSlBeforeTp && netDirMove > 0.0)
+        val tp1Dist = abs(tp1 - refPrice)
+        val forecastErr = abs(forecast.expectedMovePoints - maxFavorable)
+        val targetDistErr = abs(tp1Dist - maxFavorable)
+        val empiricalHit = if (hitTp1) 1.0 else 0.0
+        val brier = (forecast.tp1Prob - empiricalHit).let { it * it }
+
+        return ForecastEvalOutcome(
+            forecast = forecast,
+            directionCorrect = directionCorrect,
+            hitTp1 = hitTp1,
+            hitTp2 = hitTp2,
+            hitTp3 = hitTp3,
+            hitSlBeforeTp = hitSlBeforeTp,
+            forecastErrorPoints = forecastErr,
+            targetDistanceErrorPoints = targetDistErr,
+            realizedMovePoints = maxFavorable,
+            timeToTargetMinutes = timeToTp1Min,
+            brierSquaredError = brier
+        )
+    }
+
+    private fun emptyForecastSummary(splitName: String, symbol: String) = ForecastValidationSummary(
+        splitName = splitName,
+        symbol = symbol,
+        forecastsEvaluated = 0,
+        directionalAccuracyPercent = 0.0,
+        tp1HitRatePercent = 0.0,
+        tp2HitRatePercent = 0.0,
+        tp3HitRatePercent = 0.0,
+        slBeforeTpRatePercent = 0.0,
+        meanForecastErrorPoints = 0.0,
+        meanTargetDistanceErrorPoints = 0.0,
+        meanPredictedMovePoints = 0.0,
+        meanRealizedMovePoints = 0.0,
+        avgTimeToTargetMinutes = 0.0,
+        brierCalibrationError = 0.0,
+        predictedTp1ProbAvgPercent = 0.0,
+        empiricalTp1HitRatePercent = 0.0,
+        regimeBreakdowns = emptyList(),
+        timeframeBreakdowns = emptyList()
     )
 }
